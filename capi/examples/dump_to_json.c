@@ -39,6 +39,36 @@ static void host_free(uint8_t* ptr, size_t size, size_t align) {
 #endif
 }
 
+// Shared values are written out at every use, so a small file can describe a huge document: give up at a size
+// tied to the input's. `main` sets the budget.
+static size_t budget;
+
+static void charge(size_t cost) {
+    if (cost > budget) {
+        fprintf(stderr, "shared values expand into too much output: giving up\n");
+        exit(1);
+    }
+    budget -= cost;
+}
+
+static void* checked_malloc(size_t size) {
+    void* memory = malloc(size);
+    if (!memory) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    return memory;
+}
+
+static bool is_ascii(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] >= 0x80) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool is_valid_utf8(const uint8_t* data, size_t len) {
     size_t i = 0;
     while (i < len) {
@@ -73,6 +103,11 @@ static bool is_valid_utf8(const uint8_t* data, size_t len) {
 // when its bytes are valid UTF-8, else base64 plus `"__base64": true`. A non-UTF-8 name is `{"__base64": "..."}`.
 // A `marshal_dump`/`_dump_data` wrapper is a `user_marshal` / `data` object around its body.
 //
+// One limit: class, module, member and instance variable names are written without `__encoding`, because the C
+// API does not report the tag a name is stored with. Reading the JSON back gives them the default tag, so a name
+// tagged otherwise (such as `Shift_JIS`) loses its tag. A symbol value keeps it, except an explicit `US-ASCII`
+// tag on an ASCII symbol, which the C API cannot tell from none.
+//
 // marshal-rs-capi never transcodes. A `Str`'s bytes may be in any encoding, and a UTF-8 tag does not guarantee
 // valid bytes (RPG Maker's compressed script data is tagged UTF-8 but does not validate). Unvalidated bytes in
 // a JSON string would make invalid JSON, hence the base64 fallback.
@@ -83,8 +118,9 @@ static bool is_valid_utf8(const uint8_t* data, size_t len) {
 
 static yyjson_mut_val* base64_to_json(yyjson_mut_doc* doc, const uint8_t* data, size_t len) {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    charge(len);
     size_t out_len = (len + 2) / 3 * 4;
-    char* text = malloc(out_len + 1);
+    char* text = checked_malloc(out_len + 1);
     size_t o = 0;
     for (size_t i = 0; i < len; i += 3) {
         uint32_t word = (uint32_t)data[i] << 16;
@@ -107,6 +143,7 @@ static yyjson_mut_val* base64_to_json(yyjson_mut_doc* doc, const uint8_t* data, 
 // A name: a string if the bytes are valid UTF-8, else {"__base64": "..."} - never validated away or replaced.
 static yyjson_mut_val* name_to_json(yyjson_mut_doc* doc, const uint8_t* ptr, size_t len) {
     if (is_valid_utf8(ptr, len)) {
+        charge(len);
         return yyjson_mut_strncpy(doc, (const char*)ptr, len);
     }
     yyjson_mut_val* object = yyjson_mut_obj(doc);
@@ -122,6 +159,7 @@ static void add_name(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* ke
 // `"__base64": true`.
 static void add_text_value(yyjson_mut_doc* doc, yyjson_mut_val* object, const uint8_t* ptr, size_t len) {
     if (is_valid_utf8(ptr, len)) {
+        charge(len);
         yyjson_mut_obj_add_strncpy(doc, object, "__value", (const char*)ptr, len);
     } else {
         yyjson_mut_obj_add_val(doc, object, "__value", base64_to_json(doc, ptr, len));
@@ -213,6 +251,8 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         fprintf(stderr, "nested too deeply (or it refers back to itself): cut off\n");
         return yyjson_mut_null(doc);
     }
+    // What a value costs besides its text.
+    charge(64);
 
     uint8_t flags = mrs_flags(arena, id);
 
@@ -259,7 +299,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         add_name(doc, out, "__class", class_ptr, class_len);
     }
 
-    if (flags & (MRS_FLAG_USER_CLASS | MRS_FLAG_USER_DEFINED | MRS_FLAG_OLD_MODULE)) {
+    if (flags & (MRS_FLAG_USER_CLASS | MRS_FLAG_USER_DEFINED | MRS_FLAG_OLD_MODULE | MRS_FLAG_IDENTITY)) {
         yyjson_mut_val* names = yyjson_mut_arr(doc);
         if (flags & MRS_FLAG_OLD_MODULE) {
             yyjson_mut_arr_add_str(doc, names, "old_module");
@@ -269,6 +309,9 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         }
         if (flags & MRS_FLAG_USER_DEFINED) {
             yyjson_mut_arr_add_str(doc, names, "user_defined");
+        }
+        if (flags & MRS_FLAG_IDENTITY) {
+            yyjson_mut_arr_add_str(doc, names, "identity");
         }
         yyjson_mut_obj_add_val(doc, out, "__flags", names);
     }
@@ -286,11 +329,35 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         }
     }
 
+    // A symbol says its encoding only when it differs from the one its bytes get anyway.
+    if (kind == MRS_KIND_SYMBOL) {
+        const uint8_t* ptr = NULL;
+        size_t len = 0;
+        uint8_t encoding_id = 0;
+        const uint8_t* enc_ptr = NULL;
+        size_t enc_len = 0;
+        if (mrs_as_bytes(arena, id, &ptr, &len) && mrs_encoding_id(arena, id, &encoding_id)) {
+            uint8_t usual = is_ascii(ptr, len)        ? MRS_ENCODING_US_ASCII
+                            : is_valid_utf8(ptr, len) ? MRS_ENCODING_UTF_8
+                                                      : MRS_ENCODING_ASCII_8BIT;
+            if (encoding_id != usual && mrs_encoding_name(arena, id, &enc_ptr, &enc_len)) {
+                add_name(doc, out, "__encoding", enc_ptr, enc_len);
+            }
+        }
+    }
+
     switch (kind) {
         case MRS_KIND_BIGNUM: {
             uint8_t* ptr = NULL;
             size_t len = 0;
             if (mrs_as_bignum_decimal(arena, id, &ptr, &len)) {
+                bool negative = false;
+                const uint8_t* magnitude = NULL;
+                size_t size = 0;
+                // The conversion is quadratic, so a long bignum costs more than its length.
+                if (mrs_as_bignum_bytes(arena, id, &negative, &magnitude, &size)) {
+                    charge(size * (size / 64 + 1));
+                }
                 yyjson_mut_obj_add_strncpy(doc, out, "__value", (const char*)ptr, len);
                 mrs_buffer_free(ptr, len);
             } else {
@@ -299,10 +366,15 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
             break;
         }
         case MRS_KIND_FLOAT: {
-            const uint8_t* ptr = NULL;
-            size_t len = 0;
-            if (mrs_as_float_text(arena, id, &ptr, &len)) {
-                add_text_value(doc, out, ptr, len);
+            double value = 0.0;
+            if (mrs_as_f64(arena, id, &value)) {
+                if (value != value) {
+                    yyjson_mut_obj_add_str(doc, out, "__value", "nan");
+                } else if (value - value != 0.0) {
+                    yyjson_mut_obj_add_str(doc, out, "__value", value < 0.0 ? "-inf" : "inf");
+                } else {
+                    yyjson_mut_obj_add_real(doc, out, "__value", value);
+                }
             }
             break;
         }
@@ -417,7 +489,13 @@ int main(int argc, char** argv) {
     long size = ftell(input);
     fseek(input, 0, SEEK_SET);
 
-    uint8_t* bytes = malloc((size_t)size);
+    if (size < 0) {
+        fprintf(stderr, "failed to read %s\n", argv[1]);
+        fclose(input);
+        return 1;
+    }
+
+    uint8_t* bytes = checked_malloc(size > 0 ? (size_t)size : 1);
     if (fread(bytes, 1, (size_t)size, input) != (size_t)size) {
         fprintf(stderr, "failed to read %s\n", argv[1]);
         fclose(input);
@@ -433,6 +511,9 @@ int main(int argc, char** argv) {
         free(bytes);
         return 1;
     }
+
+    size_t expanded = (size_t)size > SIZE_MAX / 128 ? SIZE_MAX : (size_t)size * 128;
+    budget = expanded > (1u << 24) ? expanded : (1u << 24);
 
     yyjson_mut_doc* doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val* root = to_json(doc, arena, mrs_root(arena), 0);

@@ -190,9 +190,10 @@ module Describe
     when Module then { "t" => "module", "name" => Common.hex(o.name) }
     when Struct
       raise Unknown unless @plain.include?(o.class)
+      # Zipped: Ruby 1.8.1 has no `each_with_index` without a block.
       members = o.members.map { |name| name.to_s }
       result = { "t" => "struct", "class" => Common.class_hex(o.class),
-                 "members" => members.each_with_index.map { |name, index| [Common.hex(name), describe(o.to_a[index], d)] } }
+                 "members" => members.zip(o.to_a).map { |name, value| [Common.hex(name), describe(value, d)] } }
       result.merge(extras(o, d))
     else
       core = describe_core(o, d)

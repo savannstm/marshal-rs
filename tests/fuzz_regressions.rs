@@ -27,7 +27,8 @@ fn an_empty_instance_variable_name_is_refused_on_serialize() {
     let data: &'static [u8] = include_bytes!("fixtures/fuzz-ser-empty-ivar.bin");
     let arena = load(data).expect("the stream loads");
 
-    assert!(serde_json::to_string(&arena).is_err());
+    let error = serde_json::to_string(&arena).unwrap_err();
+    assert!(error.to_string().contains("empty name"), "{error}");
 }
 
 /// An `Object` whose class is `/IE` and which carries the wrapper ivar `E => true`. The reader keeps that ivar beside
@@ -47,4 +48,15 @@ fn an_object_wrapper_ivar_survives_a_json_round_trip() {
     de.end().expect("own JSON ends");
 
     assert_eq!(serde_json::to_string(&back).expect("serializes again"), json);
+}
+
+/// `[Str("x", Shift_JIS), Symbol(:a, Shift_JIS), @3]`: both values carry inline `"Shift_JIS"` encoding strings, and the
+/// trailing link targets the symbol's encoding string. `dump` must produce a stream whose own reload dumps identically.
+#[test]
+fn shared_encoding_names_across_strings_and_symbols_dump_stably() {
+    let bytes = b"\x04\x08[\x08I\"\x06x\x06:\x0dencoding\"\x0eShift_JISI:\x06a\x06;\x00\"\x0eShift_JIS@\x08";
+    let arena = load(bytes).expect("the stream loads");
+    let first = dump(&arena);
+    let reloaded = load(&first).expect("own output loads");
+    assert_eq!(dump(&reloaded), first);
 }

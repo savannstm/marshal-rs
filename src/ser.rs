@@ -8,14 +8,16 @@
 //! {"__type": "array", "__class": "MyArray", "__flags": ["user_class"], "__value": [1, 2, 3]}
 //! ```
 //!
-//! - `__type` (always present, always first): one of `bignum`, `float`,
+//! - `__type` (always present): one of `bignum`, `float`,
 //!   `bytes`, `str`, `symbol`, `regexp`, `array`, `hash`, `struct`,
 //!   `object`, `class`, `module`, `user_marshal`, `data` (the last two are
 //!   `marshal_dump` / `_dump_data` wrappers, whose `__value` is the body).
 //! - `__class` (omitted if none): the declared class/module name.
 //! - `__flags` (omitted if empty): any of `old_module`, `user_class`,
-//!   `user_defined`.
+//!   `user_defined`, `identity` (a hash subclass that compares by identity; with `user_class`).
 //! - `__extensions` (omitted if empty): `Module#extend`ed module names.
+//! - `__ivars` (omitted if empty): instance variables besides the encoding,
+//!   as `[name, value]` pairs.
 //! - `__encoding` (`str`/`regexp`/`symbol` only, omitted for the default
 //!   `ASCII-8BIT`, and for a symbol whose tag is the one its bytes get anyway - see
 //!   [`default_symbol_encoding`](crate::encoding::default_symbol_encoding)): the declared encoding's name (e.g. `"UTF-8"`,
@@ -23,16 +25,21 @@
 //!   its original bytes (see [`mod@crate::encoding`]).
 //! - `__value`: the kind-specific payload - a hash's is a JSON array of
 //!   `[key, value]` pairs (not a JSON object: hash keys aren't always
-//!   strings). A `str`'s, `float`'s, `symbol`'s and `class`/`module`'s is plain
+//!   strings). A `str`'s, `symbol`'s and `class`/`module`'s is plain
 //!   text when its bytes happen to validate as UTF-8 (regardless of
-//!   `__encoding`), or base64 text with `"__base64": true` (a byte array in
+//!   `__encoding`), or base64 text with `"__base64": true` (raw bytes in
 //!   [`BinaryMode::Bytes`]) otherwise - deserializing accepts either shape.
+//!   A `float`'s is its text, as Ruby writes it (see [`Arena::set_mantissa_bytes`]).
 //!   Nothing is ever validated or replaced. A name (`__class`, `__extensions`,
 //!   `__encoding`, member and ivar names) that is not UTF-8 is written as
 //!   `{"__base64": "..."}` instead of a string.
+//! - `__base64` (input, or output for non-UTF-8 text under [`BinaryMode::Base64`]):
+//!   marks a text `__value` as base64.
 //! - `__members` (struct/object only, instead of `__value`): a JSON array
 //!   of `[name, value]` pairs.
 //! - `__default` (hash only, when present): the hash's default value.
+//! - `mantissa` (`float` only, omitted when empty): the mantissa bytes Ruby 1.9.2 and earlier append to a float's
+//!   text, as an array of bytes. `__value` then holds only the text before the NUL.
 //!
 //! Keys may come in any order. If `__type` is not first the object is buffered before it is read.
 //! Object links and cycles are not preserved: shared structure becomes independent copies.
@@ -69,9 +76,23 @@ fn type_name(kind: Kind) -> &'static str {
     }
 }
 
+/// What an envelope's `__value` counts against the payload limit.
+fn payload_cost(value: ValueRef<'_, '_>, kind: Kind) -> usize {
+    match kind {
+        // Decimal conversion is quadratic, so a long bignum counts for more than its length.
+        Kind::Bignum => value.as_bignum_bytes().map_or(0, |(_, magnitude)| {
+            magnitude.len().saturating_mul((magnitude.len() / 64).max(1))
+        }),
+        Kind::Symbol => value.as_symbol_bytes().map_or(0, <[u8]>::len),
+        Kind::Class | Kind::Module => value.as_path().map_or(0, <[u8]>::len),
+        Kind::Regexp => value.as_regexp().map_or(0, |(source, _)| source.len()),
+        _ => value.as_bytes().map_or(0, <[u8]>::len),
+    }
+}
+
 /// A name (`__class`, member, ivar). Plain text when its bytes are UTF-8, else `{"__base64": ...}`.
 /// A name with a non-default encoding tag is wrapped as `{"__name" | "__base64", "__encoding": ...}`.
-struct Name<'b>(&'b [u8], BinaryMode, Option<&'b [u8]>);
+struct Name<'b>(&'b [u8], &'b Budget, Option<&'b [u8]>);
 
 impl Name<'_> {
     /// The bytes alone, without a tag.
@@ -100,15 +121,18 @@ impl Serialize for BareName<'_> {
 
 impl Serialize for Name<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mode = self.1.binary;
+        let len = self.0.len() + self.2.map_or(0, <[u8]>::len);
+        self.1.charge(len).map_err(serde::ser::Error::custom)?;
         let Some(encoding) = self.2 else {
-            return Name::bare(self.0, self.1, serializer);
+            return Name::bare(self.0, mode, serializer);
         };
         let mut map = serializer.serialize_map(Some(2))?;
-        match (core::str::from_utf8(self.0), self.1) {
+        match (core::str::from_utf8(self.0), mode) {
             (Err(_), BinaryMode::Base64) => map.serialize_entry("__base64", &base64::encode(self.0))?,
-            _ => map.serialize_entry("__name", &BareName(self.0, self.1))?,
+            _ => map.serialize_entry("__name", &BareName(self.0, mode))?,
         }
-        map.serialize_entry("__encoding", &BareName(encoding, self.1))?;
+        map.serialize_entry("__encoding", &BareName(encoding, mode))?;
         map.end()
     }
 }
@@ -180,6 +204,10 @@ fn flag_names(v: ValueRef<'_, '_>) -> Vec<&'static str> {
     if v.is_user_class() {
         out.push("user_class");
     }
+    // A plain identity hash says so with its class, `Hash`.
+    if v.is_identity_subclass() {
+        out.push("identity");
+    }
     if v.is_user_defined() {
         out.push("user_defined");
     }
@@ -190,28 +218,59 @@ fn flag_names(v: ValueRef<'_, '_>) -> Vec<&'static str> {
 /// and a cyclic link would otherwise never stop.
 pub const MAX_NESTING: usize = 256;
 
-/// Average visits allowed per arena value. Shared links can make a tiny stream expand to 2^60 values.
+/// Levels of arrays and maps one envelope level takes at most: the object, its list and a pair in the list.
+const RAW_LEVELS: usize = 3;
+
+/// Average visits allowed per arena value or container slot. Shared links can make a tiny stream expand to 2^60 values.
 const SERIALIZE_EXPANSION: usize = 64;
 
 /// Floor for [`SERIALIZE_EXPANSION`]'s limit, so small values always have room.
 const MIN_SERIALIZE_NODES: usize = 1 << 16;
+
+/// Average payload bytes allowed per arena value or container slot, on top of [`SERIALIZE_EXPANSION`] times the
+/// arena's own data: every use of a name writes it again, and takes a slot.
+const SERIALIZE_BYTES_PER_SLOT: usize = 128;
+
+/// Floor for the payload limit, so small values always have room.
+const MIN_SERIALIZE_BYTES: usize = 1 << 24;
 
 /// What one top-level serialization has used so far, and how much it may.
 struct Budget {
     depth: Cell<usize>,
     nodes: Cell<usize>,
     max_nodes: usize,
+    /// Payload bytes written: one long string linked many times costs few nodes.
+    bytes: Cell<usize>,
+    max_bytes: usize,
     binary: BinaryMode,
 }
 
 impl Budget {
-    fn for_arena(arena_len: usize, binary: BinaryMode) -> Self {
+    fn for_arena(arena: &Arena<'_>, binary: BinaryMode) -> Self {
+        // Slots count too: every use of a symbol is the same node.
+        let size = arena.slot_count();
         Self {
             depth: Cell::new(0),
             nodes: Cell::new(0),
-            max_nodes: arena_len.saturating_mul(SERIALIZE_EXPANSION).max(MIN_SERIALIZE_NODES),
+            max_nodes: size.saturating_mul(SERIALIZE_EXPANSION).max(MIN_SERIALIZE_NODES),
+            bytes: Cell::new(0),
+            max_bytes: arena
+                .data_len()
+                .saturating_mul(SERIALIZE_EXPANSION)
+                .saturating_add(size.saturating_mul(SERIALIZE_BYTES_PER_SLOT))
+                .max(MIN_SERIALIZE_BYTES),
             binary,
         }
+    }
+
+    /// Counts `len` payload bytes about to be written.
+    fn charge(&self, len: usize) -> Result<(), &'static str> {
+        let bytes = self.bytes.get().saturating_add(len);
+        if bytes > self.max_bytes {
+            return Err("too much data to serialize (shared values expand a stream into a huge document)");
+        }
+        self.bytes.set(bytes);
+        Ok(())
     }
 }
 
@@ -236,7 +295,7 @@ pub struct Envelope<'x, 'a> {
 
 impl Serialize for Envelope<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let budget = Budget::for_arena(self.arena.len(), self.binary);
+        let budget = Budget::for_arena(self.arena, self.binary);
         Bounded {
             value: ValueRef::root(self.arena),
             budget: &budget,
@@ -288,7 +347,7 @@ impl Serialize for Arena<'_> {
 /// Errors on nesting deeper than [`MAX_NESTING`] or on expansion beyond the budget, instead of overflowing or hanging.
 impl Serialize for ValueRef<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let budget = Budget::for_arena(self.arena().len(), BinaryMode::Base64);
+        let budget = Budget::for_arena(self.arena(), BinaryMode::Base64);
         Bounded {
             value: *self,
             budget: &budget,
@@ -304,7 +363,7 @@ struct Bounded<'s, 'r, 'a> {
     budget: &'s Budget,
 }
 
-impl<'r, 'a> Bounded<'_, 'r, 'a> {
+impl<'s, 'r, 'a> Bounded<'s, 'r, 'a> {
     /// Writes `__value` as the binary payload `bytes`, in the mode the serialization was asked for.
     fn serialize_binary<M: SerializeMap>(&self, map: &mut M, bytes: &[u8]) -> Result<(), M::Error> {
         match self.budget.binary {
@@ -326,14 +385,21 @@ impl<'r, 'a> Bounded<'_, 'r, 'a> {
         Ok(())
     }
 
-    const fn name<'n>(&self, bytes: &'n [u8]) -> Name<'n> {
-        Name(bytes, self.budget.binary, None)
+    const fn name<'n>(&self, bytes: &'n [u8]) -> Name<'n>
+    where
+        's: 'n,
+    {
+        Name(bytes, self.budget, None)
     }
 
     /// The name `sym` stands for, with its encoding tag when it has an unusual one.
-    fn sym_name(&self, sym: crate::arena::SymId) -> Name<'r> {
+    fn sym_name<'n>(&self, sym: crate::arena::SymId) -> Name<'n>
+    where
+        's: 'n,
+        'r: 'n,
+    {
         let (bytes, tag) = self.value.name_of(sym);
-        Name(bytes, self.budget.binary, tag)
+        Name(bytes, self.budget, tag)
     }
 
     const fn child(&self, value: ValueRef<'r, 'a>) -> Self {
@@ -345,6 +411,7 @@ impl<'r, 'a> Bounded<'_, 'r, 'a> {
 }
 
 impl Serialize for Bounded<'_, '_, '_> {
+    #[allow(clippy::too_many_lines)] // one linear pass over the envelope's keys
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let _level = Level::enter(self.budget).map_err(serde::ser::Error::custom)?;
         let value = self.value;
@@ -399,6 +466,9 @@ impl Serialize for Bounded<'_, '_, '_> {
                         }
                     }
                 }
+                self.budget
+                    .charge(payload_cost(value, kind))
+                    .map_err(serde::ser::Error::custom)?;
                 match kind {
                     Kind::Bignum => {
                         let decimal = value
@@ -409,10 +479,20 @@ impl Serialize for Bounded<'_, '_, '_> {
                     // Binary payloads travel as base64; a byte array costs 3-4 characters per byte in JSON.
                     Kind::Bytes => self.serialize_binary(&mut map, value.as_bytes().unwrap())?,
                     // Plain text when the bytes validate as UTF-8 (the common case), else base64 flagged `__base64`.
-                    // Floats, symbols and class paths take the same path: their bytes may not be UTF-8.
-                    Kind::Str | Kind::Float | Kind::Symbol | Kind::Class | Kind::Module => {
+                    // Symbols and class paths take the same path: their bytes may not be UTF-8.
+                    Kind::Float => {
+                        let (text, tail) = value
+                            .float_dump()
+                            .ok_or_else(|| serde::ser::Error::custom("not a float"))?;
+                        self.budget.charge(text.len()).map_err(serde::ser::Error::custom)?;
+                        let text = core::str::from_utf8(&text).map_err(serde::ser::Error::custom)?;
+                        map.serialize_entry("__value", text)?;
+                        if let Some(tail) = tail {
+                            map.serialize_entry("mantissa", &*tail)?;
+                        }
+                    }
+                    Kind::Str | Kind::Symbol | Kind::Class | Kind::Module => {
                         let bytes = match kind {
-                            Kind::Float => value.as_float_bytes(),
                             Kind::Symbol => value.as_symbol_bytes(),
                             Kind::Class | Kind::Module => value.as_path(),
                             _ => value.as_bytes(),
@@ -575,6 +655,11 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         Ok(self.arena.push_nil())
     }
 
+    // CBOR writes `nil` as its null, which a self-describing reader reports as an absent option.
+    fn visit_none<E: de::Error>(self) -> Result<ValueId, E> {
+        self.visit_unit()
+    }
+
     fn visit_bool<E: de::Error>(self, v: bool) -> Result<ValueId, E> {
         Ok(self.arena.push_bool(v))
     }
@@ -609,11 +694,13 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
             let mut old_module = false;
             let mut user_class = false;
             let mut user_defined = false;
+            let mut identity = false;
             let mut extensions: Vec<SymId> = Vec::new();
             let mut ivars: Vec<(SymId, ValueId)> = Vec::new();
             let mut payload = Payload::None;
             let mut default: Option<ValueId> = None;
             let mut encoding: Option<Vec<u8>> = None;
+            let mut mantissa: Option<Vec<u8>> = None;
             let mut base64_text = false;
 
             while let Some(key) = map.next_key::<String>()? {
@@ -628,6 +715,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
                                 "old_module" => old_module = true,
                                 "user_class" => user_class = true,
                                 "user_defined" => user_defined = true,
+                                "identity" => identity = true,
                                 other => {
                                     return Err(de::Error::custom(alloc::format!("unknown flag \"{other}\"")));
                                 }
@@ -647,8 +735,12 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
                         payload = Payload::Members(map.next_value_seed(MembersSeed { arena: &mut *arena })?);
                     }
                     "__default" => default = Some(map.next_value_seed(ValueSeed { arena: &mut *arena })?),
+                    "mantissa" => mantissa = Some(map.next_value_seed(BytesSeed)?),
                     "__base64" => base64_text = map.next_value()?,
                     "__encoding" => encoding = Some(map.next_value::<NameBuf>()?.bytes),
+                    other if other.starts_with("__") => {
+                        return Err(de::Error::custom(alloc::format!("unknown envelope key \"{other}\"")));
+                    }
                     _ => {
                         let _ = map.next_value::<de::IgnoredAny>()?;
                     }
@@ -678,6 +770,33 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
                 ));
             }
 
+            if identity && !(user_class && type_name == "hash") {
+                return Err(de::Error::custom("\"identity\" needs \"user_class\" on a \"hash\""));
+            }
+
+            if default.is_some() && type_name != "hash" {
+                return Err(de::Error::custom("\"__default\" is only valid on a \"hash\""));
+            }
+            if encoding.is_some() && !matches!(type_name.as_str(), "str" | "regexp" | "symbol") {
+                return Err(de::Error::custom(
+                    "\"__encoding\" is only valid on \"str\", \"regexp\" and \"symbol\"",
+                ));
+            }
+            if old_module && type_name != "module" {
+                return Err(de::Error::custom("\"old_module\" is only valid on a \"module\""));
+            }
+            if mantissa.is_some() && type_name != "float" {
+                return Err(de::Error::custom("\"mantissa\" is only valid on a \"float\""));
+            }
+            if class.is_some()
+                && !(user_class || user_defined)
+                && !matches!(type_name.as_str(), "struct" | "object" | "data" | "user_marshal")
+            {
+                return Err(de::Error::custom(
+                    "\"__class\" on this \"__type\" needs the \"user_class\" or \"user_defined\" flag",
+                ));
+            }
+
             // A `Str` that is not valid UTF-8 carries its bytes as base64 text.
             if base64_text {
                 if let Payload::Text(text) = &payload {
@@ -693,17 +812,20 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
                 default,
                 encoding.as_deref(),
                 payload,
+                mantissa,
             )
             .map_err(de::Error::custom)?;
 
             if user_class {
-                if let Some(class) = class {
-                    arena.set_user_class_sym(id, class);
+                let class = class.ok_or_else(|| de::Error::custom(NEEDS_CLASS))?;
+                if !arena.set_user_class_sym(id, class) || (identity && !arena.set_compare_by_identity(id)) {
+                    return Err(de::Error::custom(INVALID_ID));
                 }
             }
             if user_defined {
-                if let Some(class) = class {
-                    arena.set_user_defined_sym(id, class);
+                let class = class.ok_or_else(|| de::Error::custom(NEEDS_CLASS))?;
+                if !arena.set_user_defined_sym(id, class) {
+                    return Err(de::Error::custom(INVALID_ID));
                 }
             }
             for module in extensions {
@@ -734,18 +856,15 @@ fn envelope_out_of_order<'de, A: MapAccess<'de>>(
     first_key: String,
     mut map: A,
 ) -> Result<ValueId, A::Error> {
-    let depth = arena.depth;
+    let depth = arena.depth * RAW_LEVELS;
     let mut entries = Vec::new();
     entries.push((first_key, map.next_value_seed(RawSeed { depth })?));
     while let Some(key) = map.next_key::<String>()? {
         entries.push((key, map.next_value_seed(RawSeed { depth })?));
     }
-    let at = entries
-        .iter()
-        .position(|(key, _)| key == "__type")
-        .ok_or_else(|| de::Error::custom("envelope object has no \"__type\""))?;
-    let type_entry = entries.remove(at);
-    entries.insert(0, type_entry);
+    if !type_first(&mut entries) {
+        return Err(de::Error::custom("envelope object has no \"__type\""));
+    }
 
     // `visit_map` counts this level again; it was already counted by the caller.
     arena.depth -= 1;
@@ -753,6 +872,15 @@ fn envelope_out_of_order<'de, A: MapAccess<'de>>(
         ValueVisitor { arena: &mut *arena }.visit_map(MapDeserializer::<_, A::Error>::new(entries.into_iter()));
     arena.depth += 1;
     result
+}
+
+/// Moves the `__type` entry to the front, keeping the others in order; `false` if there is none.
+fn type_first(entries: &mut [(String, Raw)]) -> bool {
+    let Some(at) = entries.iter().position(|(key, _)| key == "__type") else {
+        return false;
+    };
+    entries[..=at].rotate_right(1);
+    true
 }
 
 /// A buffered serde value, to be replayed through the usual `Deserialize` code.
@@ -768,7 +896,8 @@ enum Raw {
     Map(Vec<(String, Self)>),
 }
 
-/// Reads any value into a [`Raw`], `depth` levels below the envelope root.
+/// Reads any value into a [`Raw`], `depth` arrays and maps below the envelope root (estimated high above the
+/// first buffered envelope). This only bounds the recursion; replaying checks the envelope depth.
 struct RawSeed {
     depth: usize,
 }
@@ -776,7 +905,8 @@ struct RawSeed {
 impl<'de> DeserializeSeed<'de> for RawSeed {
     type Value = Raw;
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Raw, D::Error> {
-        if self.depth >= MAX_NESTING {
+        // One envelope level to spare, for what the deepest envelope holds.
+        if self.depth >= (MAX_NESTING + 1) * RAW_LEVELS {
             return Err(de::Error::custom("nested too deeply to deserialize"));
         }
         deserializer.deserialize_any(self)
@@ -789,6 +919,9 @@ impl<'de> Visitor<'de> for RawSeed {
         write!(f, "a value produced by marshal-rs's serde envelope")
     }
     fn visit_unit<E: de::Error>(self) -> Result<Raw, E> {
+        Ok(Raw::Unit)
+    }
+    fn visit_none<E: de::Error>(self) -> Result<Raw, E> {
         Ok(Raw::Unit)
     }
     fn visit_bool<E: de::Error>(self, v: bool) -> Result<Raw, E> {
@@ -824,6 +957,8 @@ impl<'de> Visitor<'de> for RawSeed {
         while let Some(key) = map.next_key::<String>()? {
             out.push((key, map.next_value_seed(Self { depth: self.depth + 1 })?));
         }
+        // So that replaying it does not buffer it, and everything under it, all over again.
+        type_first(&mut out);
         Ok(Raw::Map(out))
     }
 }
@@ -895,12 +1030,18 @@ fn deserialize_value_payload<'de, A: MapAccess<'de>>(
         "data" | "user_marshal" => Payload::Id(map.next_value_seed(ValueSeed { arena })?),
         "array" => Payload::Ids(map.next_value_seed(SeqSeed { arena })?),
         "hash" => Payload::Pairs(map.next_value_seed(HashPairsSeed { arena })?),
+        "struct" | "object" => {
+            return Err(de::Error::custom(alloc::format!(
+                "__type \"{type_name}\" takes \"__members\", not \"__value\""
+            )));
+        }
         other => {
             return Err(de::Error::custom(alloc::format!("unknown __type \"{other}\"")));
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_from_payload(
     arena: &mut Arena<'static>,
     type_name: &str,
@@ -909,14 +1050,15 @@ fn build_from_payload(
     default: Option<ValueId>,
     encoding: Option<&[u8]>,
     payload: Payload,
+    mantissa: Option<Vec<u8>>,
 ) -> Result<ValueId, &'static str> {
     Ok(match (type_name, payload) {
         ("bignum", Payload::Text(s)) => {
             let (negative, magnitude) = bignum::decimal_to_le_bytes(&s).ok_or("invalid bignum decimal string")?;
             arena.push_bignum(negative, magnitude)
         }
-        ("float", Payload::Text(s)) => arena.push_float(s.into_bytes()),
-        ("float", Payload::Bytes(b)) => arena.push_float(b),
+        ("float", Payload::Text(s)) => push_float_payload(arena, s.into_bytes(), mantissa)?,
+        ("float", Payload::Bytes(b)) => push_float_payload(arena, b, mantissa)?,
         ("bytes", Payload::Bytes(b)) => arena.push_bytes(b),
         ("str", Payload::Text(s)) => push_str_payload(arena, s.into_bytes(), encoding)?,
         ("str", Payload::Bytes(b)) => push_str_payload(arena, b, encoding)?,
@@ -949,6 +1091,21 @@ fn build_from_payload(
             .ok_or(INVALID_ID)?,
         _ => return Err("__type does not match its __value/__members payload"),
     })
+}
+
+/// A float's text, with the mantissa bytes an envelope gives separately, if it has any.
+fn push_float_payload(
+    arena: &mut Arena<'static>,
+    text: Vec<u8>,
+    mantissa: Option<Vec<u8>>,
+) -> Result<ValueId, &'static str> {
+    match mantissa {
+        Some(mantissa) if !mantissa.is_empty() => arena
+            .push_float_with_mantissa(text, &mantissa)
+            .ok_or("\"mantissa\" does not follow the text of a float, or the text has a NUL"),
+        _ if text.contains(&0) => Err("the text of a float has a NUL: give its mantissa bytes as \"mantissa\""),
+        _ => Ok(arena.push_float(text)),
+    }
 }
 
 const INVALID_ID: &str = "a value id outside the arena, or an empty class name";
@@ -1132,17 +1289,17 @@ impl<'de> Visitor<'de> for PairVisitor<'_> {
         let arena = self.arena;
         let key = seq
             .next_element_seed(ValueSeed { arena: &mut *arena })?
-            .ok_or_else(|| de::Error::invalid_length(0, &PairExpecting))?;
+            .ok_or_else(|| de::Error::invalid_length(0, &PairExpecting("key")))?;
         let value = seq
             .next_element_seed(ValueSeed { arena: &mut *arena })?
-            .ok_or_else(|| de::Error::invalid_length(1, &PairExpecting))?;
+            .ok_or_else(|| de::Error::invalid_length(1, &PairExpecting("key")))?;
         Ok((key, value))
     }
 }
-struct PairExpecting;
+struct PairExpecting(&'static str);
 impl de::Expected for PairExpecting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a [key, value] pair")
+        write!(f, "a [{}, value] pair", self.0)
     }
 }
 
@@ -1193,11 +1350,11 @@ impl<'de> Visitor<'de> for MemberPairVisitor<'_> {
         let arena = self.arena;
         let name = seq
             .next_element::<NameBuf>()?
-            .ok_or_else(|| de::Error::invalid_length(0, &PairExpecting))?;
+            .ok_or_else(|| de::Error::invalid_length(0, &PairExpecting("name")))?;
         let name = arena.arena.name_symbol(name.bytes, name.encoding.as_deref());
         let value = seq
             .next_element_seed(ValueSeed { arena: &mut *arena })?
-            .ok_or_else(|| de::Error::invalid_length(1, &PairExpecting))?;
+            .ok_or_else(|| de::Error::invalid_length(1, &PairExpecting("name")))?;
         Ok((name, value))
     }
 }

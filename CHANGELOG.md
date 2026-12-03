@@ -1,3 +1,64 @@
+## 5.0.0
+
+### Breaking
+
+- `Arena::as_float_bytes`, `Arena::take_float_ascii` and C `mrs_as_float_text` are removed.
+- JSON/`serde` input with an unknown key starting with `__`, or a `__class`, `__encoding`, `__default` or `old_module` flag where it has no effect, is now an error instead of being dropped.
+- Integers outside `-2^30..2^30`, which Ruby cannot reliably read as a fixnum, are now bignums: from `push_fixnum`, C `mrs_push_fixnum`, `serde` input and loaded streams. `set_fixnum_value` and `mrs_set_fixnum_value` refuse them.
+
+### Added
+
+- Added `Arena::set_mantissa_bytes` and `Arena::mantissa_bytes`, and C `mrs_set_mantissa_bytes` with `MRS_MANTISSA_KEEP`, `_NEVER` and `_ALWAYS`: choose whether `dump` writes the mantissa bytes Ruby 1.9.2 and earlier add after a float's text, in any Ruby version.
+- Added `ValueRef::as_float_text`, the text `dump` writes for a float. The serde envelope gives a float's mantissa bytes as a `mantissa` array.
+- Added optional Ruby version conventions (1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7, 3.3, 3.4, 4.0): `load_as` and `load_many_as` refuse what that Ruby refuses, `Arena::builder_for` builds what it writes, and `Arena::convert_to` rewrites data for another one. C: `mrs_load_as`, `mrs_load_many_as`, `mrs_arena_new_as`, `mrs_convert_to`. WASM: a `version` argument on `load`, `loadMany`, `dump` and `dumpMany`.
+- Added `Arena::push_f64` and C `mrs_push_f64`.
+- Releases attach prebuilt C libraries (shared and static, `-O2 -g`) for Linux x86_64 and Windows x86_64 MSVC, with the header, and the WASM package.
+- Added identity hashes: `Arena::set_compare_by_identity`, `ValueRef::compare_by_identity`, C `mrs_set_compare_by_identity` and `MRS_FLAG_IDENTITY`, and the `identity` envelope flag.
+- Added `ValueRef::entry_at`, `member_at` and `get_bytes`.
+
+### Changed
+
+- Converting a bignum to decimal is about 30 times faster.
+- Floats are stored as numbers, not text. `dump` writes each float's text as the arena's Ruby does: 17 digits up to 1.9.2, the shortest text after. A stream loaded without a version now dumps the shortest text: the value is the same, but the bytes may differ. Use `load_as` for byte-exact output.
+
+### Removed
+
+- Removed the `thiserror` dependency (`--no-default-features` now has zero dependencies).
+
+### Fixed
+
+- Fixed loading a hash subclass that compares by identity, as Ruby 3.3+ writes it, which failed.
+- Fixed saving dropping the empty instance-variable wrappers Ruby 1.8 and 1.9 write around some `marshal_dump` values and binary symbols.
+- Fixed an `E` or `encoding` instance variable with an unexpected value being changed or dropped on save.
+- Fixed `as_f64` ignoring the mantissa bytes Ruby adds to the value. Like Ruby, it now reads text that is not a number as the number it starts with, or `0.0`, instead of returning nothing.
+- Fixed a panic or a wrong symbol when a symbol link pointed at an unused or stale symbol table slot. The table passed to `Reader::new` must be empty.
+- Fixed serialization refusing data that repeats a symbol many times.
+- Fixed deeply nested envelopes failing to load when `__type` is not the first key, as with `serde_json::Value`.
+- Fixed very slow or stalled `load` and `dump` on streams with many distinct encoding names.
+- Fixed loading `nil` from CBOR and other formats that write it as an absent value, including inside an envelope whose `__type` is not first.
+- Fixed `Arena::push_str_with_encoding` and `push_str_with_encoding_name` turning `ASCII-8BIT` strings into `UTF-8` after a `serde` round trip.
+- Fixed `ValueRef::encoding_name`, `Arena::custom_encoding_of` and C `mrs_encoding_name` returning nothing for custom-encoded strings and regexps inside a `marshal_dump` or `_dump_data` wrapper.
+- Fixed `dump` writing `:E` or `:encoding` twice instead of linking when the stream also uses them as symbols, and stabilized `dump` on streams where both a string and a symbol carry inline encoding names.
+- Fixed `ValueRef::lookup` treating symbols with identical bytes in different encodings as equal keys.
+- Fixed JSON/serde deserialization ignoring an empty `__class` on `user_class` and `user_defined` values, and rejecting non-canonical base64 padding bits.
+- Fixed `Arena::set_array_*` and `set_member_*` leaving unreferenced nodes behind when a call fails.
+- Fixed small files with long custom encoding names using huge amounts of memory on load.
+- Fixed small files with long values repeated many times serializing into huge documents. This is now an error.
+- Fixed `ValueRef::lookup` not matching string keys as Ruby does: it ignored encodings, and never matched a binary string against an encoded one.
+- Fixed `push_extra_ivar` using memory quadratic in the number of instance variables when adding to several objects in turn.
+
+### C
+
+- Fixed a possible memory corruption in C when arenas from one `mrs_load_many` were freed on different threads.
+- Fixed slow walks over large hashes and objects through the C API.
+- Fixed C `mrs_dump` and `mrs_as_bignum_decimal` leaking a buffer when `out_len` is `NULL`.
+- Fixed C `mrs_array_len`, `mrs_hash_len` and `mrs_members_len` returning non-zero counts for other container kinds, `mrs_set_string_with_encoding` rejecting `ASCII-8BIT` (`MRS_KIND_BYTES`) strings, and a startup race in `no_std` `mrs_set_allocator`.
+- Fixed the `dump_to_json.c` example producing huge output from small files, ignoring failed allocations and dropping symbol encodings.
+
+### WASM
+
+- Fixed WASM returning `undefined` instead of `null` for `nil`, which `JSON.stringify` dropped.
+
 ## 4.0.1
 
 - **Found by fuzzing!!!** Fixed JSON round trip for objects that carry wrapper ivars (`I`-wrapped `E` etc.). Previously, `__ivars` on an `object` envelope was loaded as a member, so the JSON changed on the second round trip and `fuzz/ser` crashed. It now loads as an extra ivar, matching what Marshal loading produces.

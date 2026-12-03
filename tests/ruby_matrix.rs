@@ -1,13 +1,14 @@
 //! Which Ruby reads which Ruby's data. Every interpreter in `RUBIES` (a list separated by `:`, or `;` on Windows) writes the values in
 //! `tests/fixtures/matrix.rb`. marshal-rs must dump each of those files back to the same bytes. Then every
 //! interpreter must read the marshal-rs output of its own version and of every version below it, and see the same
-//! data as it sees in the original. Opt-in: without `RUBIES` the test prints a note and passes.
+//! data as it sees in the original. Without `RUBIES` the test fails, unless `MARSHAL_SKIP_RUBIES` lists `matrix` (or
+//! `all`).
 //!
 //! Ruby's own bugs are listed in `KNOWN_FAILURES`. Such a reader fails on the original too, and it must fail on the
 //! marshal-rs output as well. An entry whose failure no longer happens is stale and fails the test.
 #![cfg(all(feature = "alloc", not(miri)))]
 
-use marshal_rs::{dump, load_many};
+use marshal_rs::{Arena, RubyVersion, ValueRef, dump, load_as, load_many, load_many_as};
 use std::{
     collections::BTreeMap,
     fmt, fs,
@@ -27,6 +28,8 @@ impl fmt::Display for Version {
 struct Interpreter {
     path: String,
     version: Version,
+    /// A Ruby before 1.9.3 built for Windows, whose `printf` rounds 17-digit float text wrongly (MSVCRT).
+    msvcrt: bool,
 }
 
 /// The version from `ruby -v`, which starts `ruby 1.9.3p551 ...` or `ruby 4.0.9 (...)`.
@@ -42,6 +45,20 @@ fn version_of(path: &str) -> Option<Version> {
     Some(Version(parts.next()??, parts.next()??, parts.next()??))
 }
 
+/// The conventions of a Ruby: those of the newest version in scope that is not newer than it.
+fn conventions(version: Version) -> RubyVersion {
+    match version {
+        Version(1, 8, patch) if patch < 7 => RubyVersion::V1_8_1,
+        Version(1, 8, _) => RubyVersion::V1_8_7,
+        Version(1, 9, patch) if patch < 3 => RubyVersion::V1_9_2,
+        Version(1, ..) => RubyVersion::V1_9_3,
+        Version(2, ..) => RubyVersion::V2_7,
+        Version(3, minor, _) if minor < 4 => RubyVersion::V3_3,
+        Version(3, ..) => RubyVersion::V3_4,
+        _ => RubyVersion::V4_0,
+    }
+}
+
 /// The separator of `RUBIES`: `:` as in PATH, except on Windows, where a path can have a drive letter `:` in it.
 const RUBIES_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
 
@@ -52,9 +69,19 @@ fn interpreters() -> Vec<Interpreter> {
     let mut rubies: Vec<Interpreter> = list
         .split(RUBIES_SEPARATOR)
         .filter(|path| !path.is_empty())
-        .map(|path| Interpreter {
-            path: path.to_owned(),
-            version: version_of(path).unwrap_or_else(|| panic!("{path} is not a Ruby interpreter")),
+        .map(|path| {
+            let version = version_of(path).unwrap_or_else(|| panic!("{path} is not a Ruby interpreter"));
+            let banner = Command::new(path)
+                .arg("-v")
+                .output()
+                .expect("run the Ruby named in RUBIES")
+                .stdout;
+            let banner = String::from_utf8_lossy(&banner);
+            Interpreter {
+                path: path.to_owned(),
+                version,
+                msvcrt: (banner.contains("mingw") || banner.contains("mswin")) && version <= Version(1, 9, 2),
+            }
         })
         .collect();
     rubies.sort_by_key(|ruby| ruby.version);
@@ -77,24 +104,12 @@ const KNOWN_FAILURES: &[(&str, &str, &str, &str)] = &[
         "1.8.7 writes a non-ASCII symbol without an encoding, which 1.9.3 reads as US-ASCII and rejects with \
          EncodingError",
     ),
+    ("1.9.3", "1.8.1", "symbol_utf8.bin", "as 1.9.3 reading 1.8.7"),
+    ("1.9.3", "1.9.2", "symbol_utf8.bin", "as 1.9.3 reading its own"),
+    ("1.9.2", "1.8.1", "symbol_utf8.bin", "as 1.9.3 reading 1.8.7"),
+    ("1.9.2", "1.8.7", "symbol_utf8.bin", "as 1.9.3 reading 1.8.7"),
+    ("1.9.2", "1.9.2", "symbol_utf8.bin", "as 1.9.3 reading its own"),
 ];
-
-/// Dumps that differ from the writer's original although the same structures are dumped differently by other versions,
-/// so the difference is Ruby's form, not marshal-rs's: (writer, file, why). An entry whose dump matches again is stale.
-const KNOWN_DUMP_DIFFERENCES: &[(&str, &str, &str)] = &[(
-    "1.9.3",
-    "symbol_utf8.bin",
-    "the same literal is a binary symbol on 1.9.3 and a UTF-8 one on 2.7.8 and later. 1.9.3 writes the binary symbol \
-     with an empty instance-variable wrapper, 2.7.8 and later write it bare, and 1.8.7 writes it bare. marshal-rs \
-     writes it bare, as 2.7.8 and later do",
-)];
-
-fn known_dump_difference(writer: Version, file: &str) -> Option<&'static str> {
-    KNOWN_DUMP_DIFFERENCES
-        .iter()
-        .find(|&&(w, f, _)| w == writer.to_string() && f == file)
-        .map(|&(.., why)| why)
-}
 
 fn known_reason(reader: Version, writer: Version, file: &str) -> Option<&'static str> {
     KNOWN_FAILURES
@@ -158,19 +173,145 @@ fn file_of(key: &str) -> &str {
     key.split('#').next().unwrap_or(key)
 }
 
+/// `convert_to` turns the newest Ruby's dump of a value into each older Ruby's dump of it, and back where the old
+/// data says enough.
+#[test]
+fn convert_to_writes_what_the_target_ruby_writes() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ruby-convert");
+    let written: Vec<(Interpreter, PathBuf)> = interpreters()
+        .into_iter()
+        .map(|ruby| {
+            let dir = root.join(ruby.version.to_string());
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let stdout = run(&ruby, &fixture("convert.rb"), &dir).unwrap_or_else(|error| panic!("{error}"));
+            assert!(
+                stdout.trim_end().ends_with("done"),
+                "{}: convert.rb did not finish",
+                ruby.version
+            );
+            (ruby, dir)
+        })
+        .collect();
+    let Some(((newest, newest_dir), older)) = written.split_last() else {
+        return;
+    };
+
+    let converted = |bytes: &[u8], from: RubyVersion, to: RubyVersion, untagged: Option<&[u8]>| {
+        let mut arena = load_as(bytes, from).map_err(|error| format!("load: {error}"))?;
+        arena.convert_to(to, untagged).map_err(|error| error.to_string())?;
+        let out = dump(&arena);
+        load_as(&out, to).map_err(|error| format!("reload: {error}"))?;
+        Ok::<_, String>(out)
+    };
+    let mut problems = Vec::new();
+    let mut compared = 0;
+    for (ruby, dir) in older {
+        let (new, old) = (conventions(newest.version), conventions(ruby.version));
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            // The C runtime's `printf` rounds 17-digit text wrongly in these builds (Ruby 1.8 writes
+            // `4.5125405932776628e-21` for the double `4.5125405932792036e-21`), so their float text is not compared.
+            if ruby.msvcrt && name == "text_floats.bin" {
+                continue;
+            }
+            let theirs = fs::read(&path).unwrap();
+            let ours = fs::read(newest_dir.join(&name)).unwrap();
+            let untagged = (ruby.version < Version(1, 9, 0)).then_some(&b"UTF-8"[..]);
+            let mut check = |direction: &str, result: Result<Vec<u8>, String>, expected: &[u8]| {
+                compared += 1;
+                match result {
+                    Ok(bytes) if bytes == expected => {}
+                    Ok(bytes) => problems.push(format!(
+                        "{} {name} {direction}:\n  {:?}\n  {:?}",
+                        ruby.version,
+                        String::from_utf8_lossy(&bytes),
+                        String::from_utf8_lossy(expected)
+                    )),
+                    Err(error) => problems.push(format!("{} {name} {direction}: {error}", ruby.version)),
+                }
+            };
+            check("from the newest", converted(&ours, new, old, None), &theirs);
+            // 1.9 cannot load its own binary symbols; everything else it reads is converted back.
+            if name.starts_with("text_") {
+                check("to the newest", converted(&theirs, old, new, untagged), &ours);
+            }
+        }
+    }
+    assert!(older.is_empty() || compared > 20, "only {compared} files were compared");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Every Ruby writes a float as `push_f64` does for its version, and `as_f64` reads it back.
+#[test]
+fn every_ruby_writes_floats_as_push_f64_does() {
+    let unhex = |text: &str| -> Vec<u8> {
+        text.as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    };
+    let mut problems = Vec::new();
+    for ruby in interpreters() {
+        if ruby.msvcrt {
+            // The C runtime's `printf` rounds 17-digit text wrongly in this build, so its floats are not the ones
+            // marshal-rs writes, and its loads of them may differ too.
+            eprintln!(
+                "{}: floats are not compared, its printf rounds them wrongly",
+                ruby.version
+            );
+            continue;
+        }
+        let stdout = run(&ruby, &fixture("floats.rb"), Path::new(".")).expect("write the floats");
+        assert!(
+            stdout.trim_end().ends_with("done"),
+            "{}: floats.rb did not finish",
+            ruby.version
+        );
+        let version = conventions(ruby.version);
+        let mut differences = Vec::new();
+        for line in stdout.lines().filter(|line| line.contains(' ')) {
+            let (bits, dumped) = line.trim_end().split_once(' ').unwrap();
+            let value = f64::from_bits(u64::from_str_radix(bits, 16).unwrap());
+            let dumped = unhex(dumped);
+            let mut arena = Arena::builder_for(version);
+            let float = arena.push_f64(value);
+            arena.set_root(float);
+            let built = dump(&arena);
+            let read = ValueRef::root(&load_as(&dumped, version).unwrap()).as_f64().unwrap();
+            if built != dumped || read.to_bits() != value.to_bits() {
+                differences.push(format!(
+                    "{value:e}: built {:?}, Ruby {:?}, read {read:e}",
+                    String::from_utf8_lossy(&built[2..]),
+                    String::from_utf8_lossy(&dumped[2..])
+                ));
+            }
+        }
+        if !differences.is_empty() {
+            problems.push(format!(
+                "{}: {} floats differ, such as\n{}",
+                ruby.version,
+                differences.len(),
+                differences[..differences.len().min(8)].join("\n")
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 #[test]
 fn every_ruby_reads_its_own_data_and_the_data_of_the_versions_below_it() {
     let rubies = interpreters();
     if rubies.is_empty() {
-        // The CI job that builds the Rubies sets this, so a failed build fails the job instead of passing with nothing tested.
+        // Nothing would be tested, so say so loudly unless the machine opted out.
+        let skip = std::env::var("MARSHAL_SKIP_RUBIES")
+            .is_ok_and(|list| list.split(',').any(|item| matches!(item.trim(), "matrix" | "all")));
         assert!(
-            std::env::var_os("MARSHAL_REQUIRE_RUBIES").is_none(),
-            "MARSHAL_REQUIRE_RUBIES is set, but RUBIES names no interpreter"
+            skip,
+            "RUBIES names no interpreter: set it, or list `matrix` in MARSHAL_SKIP_RUBIES"
         );
-        eprintln!(
-            "the Ruby version matrix is skipped: set RUBIES to a list of interpreters, separated by \
-             `{RUBIES_SEPARATOR}`"
-        );
+        eprintln!("the Ruby version matrix is skipped: MARSHAL_SKIP_RUBIES lists it");
         return;
     }
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ruby-matrix");
@@ -208,20 +349,21 @@ fn every_ruby_reads_its_own_data_and_the_data_of_the_versions_below_it() {
                     continue;
                 }
             };
-            let file = path.file_name().unwrap().to_str().unwrap();
-            match (redump != bytes, known_dump_difference(ruby.version, file)) {
-                (true, None) => problems.push(format!(
+            // The Ruby that wrote the file takes it, so loading as that version does.
+            let file = path.file_name().unwrap().to_string_lossy();
+            match load_many_as(&bytes, conventions(ruby.version)) {
+                Ok(arenas) if arenas.iter().flat_map(|arena| dump(arena)).eq(redump.iter().copied()) => {}
+                Ok(_) => problems.push(format!("{} {file}: the dump after load_as differs", ruby.version)),
+                Err(error) => problems.push(format!("{} {file}: not loadable as its writer: {error}", ruby.version)),
+            }
+            if redump != bytes {
+                problems.push(format!(
                     "{} {}: marshal-rs dumps it as {} bytes, Ruby wrote {}",
                     ruby.version,
                     path.display(),
                     redump.len(),
                     bytes.len()
-                )),
-                (false, Some(_)) => problems.push(format!(
-                    "{} {file}: the known dump difference no longer happens; remove it from KNOWN_DUMP_DIFFERENCES",
-                    ruby.version
-                )),
-                _ => {}
+                ));
             }
             fs::write(produced.join(path.file_name().unwrap()), &redump).unwrap();
         }

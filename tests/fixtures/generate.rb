@@ -28,7 +28,7 @@ FIXTURES = []
 
 def record(name, bytes, group, desc, extra = {})
   raise "duplicate fixture #{name}" if FIXTURES.any? { |fixture| fixture["name"] == name }
-  File.binwrite(File.join(OUT, "#{name}.bin"), bytes.b)
+  File.open(File.join(OUT, "#{name}.bin"), "wb") { |file| file.write(bytes.b) }
   FIXTURES << { "name" => name, "group" => group, "desc" => desc }.merge(extra)
 end
 
@@ -298,6 +298,11 @@ def save_mantissa(value)
   out
 end
 
+# The decimal text of `value` as this Ruby dumps it: Ruby 1.9.2 appends the mantissa tail, which is cut off here.
+def decimal_text(value)
+  Marshal.dump(value)[4..-1].split("\0".b, 2)[0]
+end
+
 # Floats as Ruby 1.9.2 wrote them in the RPG Maker VX Ace data this was checked against: the shortest text that
 # reads back exactly ("1.2", "0.02") or 17 digits ("0.80000000000000004"), then the 2-byte mantissa tail. Ruby
 # itself still reads these (`load_mantissa`), which the generator checks.
@@ -305,7 +310,7 @@ LAYOUT_FLOATS = [1.2, 0.6, 0.8, 0.7, 0.08, 1.1, 0.9, 0.95, 0.2, 0.02, 0.33, 1.6,
                  123_456.789, -2.5e-7, 2.0**0.5, 4.35, 1e15 / 7, 3.0e-300 / 7, 1e-5 / 3]
 LAYOUT_FLOATS.each_with_index do |value, index|
   tail = save_mantissa(value)
-  [["shortest", Marshal.dump(value)[4..-1]], ["digits17", format("%.17g", value)]].each do |style, text|
+  [["shortest", decimal_text(value)], ["digits17", format("%.17g", value)]].each do |style, text|
     w = Wire.new
     w.float(text, tail)
     bytes = w.bytes
@@ -335,9 +340,9 @@ end
   w.float("1.5", tail)
   # Ruby 4 still accepts all of these (it folds the tail into extra precision); a failure here would mean the
   # fixture is not the kind of data it claims to be.
-  Marshal.load(w.bytes)
+  loaded = Marshal.load(w.bytes)
   emit_raw("float_synthetic_tail_#{name}", "float_synthetic", w.bytes,
-           "text" => "1.5", "tail" => Common.hex(tail), "value_bits" => Common.hex([1.5].pack("E")))
+           "text" => "1.5", "tail" => Common.hex(tail), "value_bits" => Common.hex([loaded].pack("E")))
 end
 
 %w[inf -inf nan 0 -0].each do |text|
@@ -350,7 +355,7 @@ end
 # Many in one document, with object links back to earlier floats, and next to non-UTF-8 text.
 w = Wire.new
 w.array(LAYOUT_FLOATS.size * 2 + 1) do
-  LAYOUT_FLOATS.each { |value| w.float(Marshal.dump(value)[4..-1], save_mantissa(value)) }
+  LAYOUT_FLOATS.each { |value| w.float(decimal_text(value), save_mantissa(value)) }
   LAYOUT_FLOATS.each_index { |index| w.link(1 + index) } # index 0 is the array itself
   w.float("2.5", "\0\xff\xfe".b)
 end
@@ -464,8 +469,10 @@ end
 
 emit("core_rational", "core", [Rational(3, 4), Rational(-1, 3), Rational(0), Rational(2**70, 3), Rational(5, 1)])
 emit("core_complex", "core", [Complex(1, 2), Complex(1.5, -2.5), Complex(0, 0), Complex(2**70, 1), Complex(Rational(1, 2), 3)])
-emit("core_date", "core", [Date.new(2000, 1, 2), Date.new(1582, 10, 15), Date.new(-4712, 1, 1), Date.new(9999, 12, 31)])
-emit("core_datetime", "core", [DateTime.new(2000, 1, 2, 3, 4, 5), DateTime.new(2000, 1, 2, 3, 4, 5, "+09:00")])
+if defined?(Date) # `date` is an extension some builds are missing
+  emit("core_date", "core", [Date.new(2000, 1, 2), Date.new(1582, 10, 15), Date.new(-4712, 1, 1), Date.new(9999, 12, 31)])
+  emit("core_datetime", "core", [DateTime.new(2000, 1, 2, 3, 4, 5), DateTime.new(2000, 1, 2, 3, 4, 5, "+09:00")])
+end
 emit("core_random", "core", Random.new(42))
 # (Not one twice: Ruby itself loads the link to a repeated Encoding as the String its data was.)
 emit("core_encoding_objects", "core", [Encoding::UTF_8, Encoding::Shift_JIS, Encoding::BINARY, Encoding::EUC_JP, Encoding::US_ASCII])
@@ -660,5 +667,5 @@ require_relative "generate_ruby26" if RUBY_VERSION >= "2.6"
 require_relative "generate_ruby31" if RUBY_VERSION >= "3.1"
 require_relative "generate_ruby32" if RUBY_VERSION >= "3.2"
 
-File.write(File.join(OUT, "manifest.json"), MiniJSON.dump("fixtures" => FIXTURES))
+File.open(File.join(OUT, "manifest.json"), "w") { |file| file.write(MiniJSON.dump("fixtures" => FIXTURES)) }
 puts "wrote #{FIXTURES.size} fixtures to #{OUT}"

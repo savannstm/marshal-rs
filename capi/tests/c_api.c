@@ -1,10 +1,13 @@
 #include <marshal-rs/marshal.h>
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static int failures = 0;
+static size_t alloc_calls = 0;
+static size_t free_calls = 0;
 
 #define CHECK(cond) \
     do { \
@@ -13,6 +16,36 @@ static int failures = 0;
             failures++; \
         } \
     } while (0)
+
+typedef struct {
+    void* raw;
+    size_t size;
+    size_t align;
+} AllocHeader;
+
+static uint8_t* tracked_alloc(size_t size, size_t align) {
+    size_t eff_align = align < sizeof(void*) ? sizeof(void*) : align;
+    size_t total = sizeof(AllocHeader) + eff_align + (size == 0 ? 1 : size);
+    void* raw = malloc(total);
+    if (!raw) {
+        return NULL;
+    }
+    uintptr_t start = (uintptr_t)raw + sizeof(AllocHeader);
+    uintptr_t aligned = (start + (eff_align - 1)) & ~(uintptr_t)(eff_align - 1);
+    AllocHeader header = { raw, size, align };
+    memcpy((void*)(aligned - sizeof(AllocHeader)), &header, sizeof(header));
+    alloc_calls++;
+    return (uint8_t*)aligned;
+}
+
+static void tracked_free(uint8_t* ptr, size_t size, size_t align) {
+    AllocHeader header;
+    memcpy(&header, ptr - sizeof(AllocHeader), sizeof(header));
+    CHECK(header.size == size);
+    CHECK(header.align == align);
+    free(header.raw);
+    free_calls++;
+}
 
 static void test_scalars_and_invalid_input(void) {
     /* nil */
@@ -310,11 +343,12 @@ static void test_building_and_wrappers(void) {
     CHECK(mrs_body(arena, body) == MRS_VALUE_ID_NONE);
     mrs_arena_free(arena);
 
-    /* Float text, and bytes after the value. */
+    /* Float value, and bytes after the value. */
     const uint8_t flt[] = { 0x04, 0x08, 'f', 0x08, '1', '.', '5' };
     arena = mrs_load(flt, sizeof(flt), NULL);
     CHECK(arena != NULL);
-    CHECK(mrs_as_float_text(arena, mrs_root(arena), &name, &name_len) && name_len == 3);
+    double float_val = 0.0;
+    CHECK(mrs_as_f64(arena, mrs_root(arena), &float_val) && float_val == 1.5);
     mrs_arena_free(arena);
     const uint8_t trailing[] = { 0x04, 0x08, '0', 'x' };
     MrsLoadError err = { MRS_ERROR_OK, 0 };
@@ -383,6 +417,8 @@ static int test_real_fixture(const char* path) {
 }
 
 int main(int argc, char** argv) {
+    mrs_set_allocator(tracked_alloc, tracked_free);
+
     test_scalars_and_invalid_input();
     test_hash_traversal_and_dump_roundtrip();
     test_object_and_class_name();
@@ -395,6 +431,13 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         test_real_fixture(argv[i]);
     }
+
+#ifdef MRS_TEST_NO_STD
+    CHECK(alloc_calls > 0);
+    CHECK(alloc_calls == free_calls);
+#else
+    CHECK(alloc_calls == 0 && free_calls == 0);
+#endif
 
     if (failures == 0) {
         printf("all C API checks passed\n");

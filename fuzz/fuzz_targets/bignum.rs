@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use marshal_rs::bignum::{decimal_to_le_bytes, le_bytes_to_decimal, MAX_CONVERTIBLE_BYTES};
+use marshal_rs::bignum::{MAX_CONVERTIBLE_BYTES, decimal_to_le_bytes, le_bytes_to_decimal};
 
 fuzz_target!(|data: &[u8]| {
     // Bytes as a magnitude and a sign. The conversion is quadratic, so the library caps what it

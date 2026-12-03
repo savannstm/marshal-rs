@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use marshal_rs::{dump, load, load_many, Arena};
+use marshal_rs::{Arena, dump, load, load_many};
 
 /// Walks every value reachable from the root without recursion (the arena may be cyclic or very deep).
 fn walk(arena: &Arena<'_>) -> usize {
@@ -15,7 +15,13 @@ fn walk(arena: &Arena<'_>) -> usize {
         visited += 1;
 
         let value = marshal_rs::ValueRef::new(arena, id);
-        let _ = (value.kind(), value.class_name(), value.as_i64(), value.as_f64(), value.as_str());
+        let _ = (
+            value.kind(),
+            value.class_name(),
+            value.as_i64(),
+            value.as_f64(),
+            value.as_str(),
+        );
         let _ = (value.as_bigint_decimal(), value.encoding_name());
         stack.extend(value.array().map(|child| child.id()));
         stack.extend(value.entries().flat_map(|(key, value)| [key.id(), value.id()]));

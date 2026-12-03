@@ -108,8 +108,10 @@ emit("r187_core_time_shared", "core18", [t, t, Time.at(1_700_000_000)])
 emit("r187_core_range", "core18", [1..5, 1...5, "a".."e", 1.5..2.5, -5..-1, Sjis::TEXT..Sjis::TEXT + "z"])
 r = 1..3
 emit("r187_core_range_shared", "core18", [r, r, 4...6])
-emit("r187_core_exceptions", "core18",
-     [RuntimeError.new("msg"), ArgumentError.new(Sjis::TEXT), StandardError.new("x").tap { |e| e.set_backtrace(["a.rb:1", "b.rb:2"]) }])
+# No `tap`: Ruby 1.8.1 lacks it.
+with_backtrace = StandardError.new("x")
+with_backtrace.set_backtrace(["a.rb:1", "b.rb:2"])
+emit("r187_core_exceptions", "core18", [RuntimeError.new("msg"), ArgumentError.new(Sjis::TEXT), with_backtrace])
 emit("r187_core_exception_raised", "core18", (begin; raise "boom"; rescue => e; e; end))
 emit("r187_core_set", "core18", [Set.new, Set.new([1, 2, 3]), Set.new([Sjis::TEXT, :a])])
 emit("r187_core_ostruct", "core18", OpenStruct.new(:a => 1, :b => Sjis::TEXT))

@@ -33,31 +33,39 @@ fn packed_int_roundtrip() {
     ] {
         roundtrip(value);
     }
-}
-
-#[test]
-fn packed_int_roundtrip_is_dense_around_the_byte_boundaries() {
+    // Dense around the one-, two- and three-byte boundaries.
     for value in -70_000..=70_000 {
         roundtrip(value);
     }
 }
 
 #[test]
-fn tag_from_byte_rejects_unknown() {
-    assert!(Tag::from_byte(b'!').is_none());
-    assert_eq!(Tag::from_byte(b'0'), Some(Tag::Nil));
+fn multi_byte_packed_ints_are_little_endian() {
+    let mut buf = [0u8; 5];
+    assert_eq!(encode_int(256, &mut buf), &[2, 0x00, 0x01]);
+    assert_eq!(encode_int(70_000, &mut buf), &[3, 0x70, 0x11, 0x01]);
+    assert_eq!(encode_int(-70_000, &mut buf), &[0xfd, 0x90, 0xee, 0xfe]);
+    assert_eq!(encode_int(-256, &mut buf), &[0xff, 0x00]);
+    assert_eq!(encode_int(i32::MAX, &mut buf), &[4, 0xff, 0xff, 0xff, 0x7f]);
+    assert_eq!(encode_int(i32::MIN, &mut buf), &[0xfc, 0x00, 0x00, 0x00, 0x80]);
+    assert_eq!(decode_int(-3, &[0x90, 0xee, 0xfe]), -70_000);
+    assert_eq!(decode_int(3, &[0x70, 0x11, 0x01]), 70_000);
 }
+
+/// The type bytes of Marshal 4.8, from the format's specification: no more, no fewer.
+const SPEC_TAG_BYTES: &[u8; 25] = b"0TFieCodufl\"/[{}SMcm:;I@U";
 
 #[test]
 fn every_defined_tag_byte_maps_back_to_itself() {
-    let mut defined = 0;
     for byte in 0..=u8::MAX {
-        if let Some(tag) = Tag::from_byte(byte) {
-            assert_eq!(tag.byte(), byte);
-            defined += 1;
+        match Tag::from_byte(byte) {
+            Some(tag) => {
+                assert_eq!(tag.byte(), byte);
+                assert!(SPEC_TAG_BYTES.contains(&byte), "{byte:#04x} is not in the spec");
+            }
+            None => assert!(!SPEC_TAG_BYTES.contains(&byte), "{byte:#04x} has no tag"),
         }
     }
-    assert_eq!(defined, 25);
 }
 
 #[test]

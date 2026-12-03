@@ -20,13 +20,16 @@ exclude = [
     "/.github",
     "/rustfmt.toml",
     "/benches",
+    "/docs",
+    "/tests",
+    "/CHANGELOG.md",
 ]
 
 [workspace]
 members = ["capi", "wasm"]
 
 [workspace.package]
-version = "4.0.1"
+version = "5.0.0"
 edition = "2021"
 rust-version = "1.81.0"
 authors = ["savannstm <savannstm@gmail.com>"]
@@ -48,7 +51,6 @@ serde = ["alloc", "dep:serde"]
 serde = { version = "1.0.229", optional = true, default-features = false, features = [
     "alloc",
 ] }
-thiserror = { version = "2.0.21", default-features = false }
 
 [dev-dependencies]
 ciborium = "0.2.2"
@@ -92,3 +94,24 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# Distributed C libraries: release with `-O2 -g` equivalents (`opt-level = 2`, full debug info).
+[profile.dist]
+inherits = "release"
+opt-level = 2
+debug = 2
+
+[profile.opt]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.size]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

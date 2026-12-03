@@ -4,6 +4,36 @@
 pub const MAJOR_VERSION: u8 = 4;
 pub const MINOR_VERSION: u8 = 8;
 
+/// A Ruby whose conventions a load or a build can follow. Every one reads and writes format 4.8.
+///
+/// 2.7 stands for 2.7.8, and 3.3 and later for the latest patch release of that branch.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum RubyVersion {
+    V1_8_1,
+    V1_8_7,
+    V1_9_2,
+    V1_9_3,
+    V2_7,
+    V3_3,
+    V3_4,
+    #[default]
+    V4_0,
+}
+
+impl RubyVersion {
+    /// Ruby 1.8: strings and symbols have no encodings.
+    #[inline]
+    pub(crate) const fn is_1_8(self) -> bool {
+        matches!(self, Self::V1_8_1 | Self::V1_8_7)
+    }
+
+    #[inline]
+    pub(crate) const fn is_1_9(self) -> bool {
+        matches!(self, Self::V1_9_2 | Self::V1_9_3)
+    }
+}
+
 /// A Marshal type tag. Built only via [`Tag::from_byte`], so it is always one of the defined bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]

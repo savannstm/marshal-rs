@@ -7,6 +7,10 @@ fn from_json(json: &str) -> Result<Arena<'static>, serde_json::Error> {
     serde_json::from_str(json)
 }
 
+fn error_of(json: &str) -> String {
+    from_json(json).map(drop).unwrap_err().to_string()
+}
+
 #[test]
 fn trivial_values_are_bare_json() {
     let mut arena = Arena::builder();
@@ -57,11 +61,9 @@ fn binary_payloads_are_base64_in_json() {
 }
 
 #[test]
-fn legacy_byte_arrays_and_bad_base64_are_handled() {
+fn legacy_byte_arrays_are_read() {
     let old = from_json(r#"{"__type":"bytes","__value":[1,2,3]}"#).unwrap();
     assert_eq!(ValueRef::root(&old).as_bytes(), Some(&[1u8, 2, 3][..]));
-    assert!(from_json(r#"{"__type":"bytes","__value":"AQI"}"#).is_err());
-    assert!(from_json(r#"{"__type":"bytes","__value":"A===" }"#).is_err());
 }
 
 #[test]
@@ -81,23 +83,63 @@ fn envelope_keys_may_come_in_any_order() {
 
 #[test]
 fn envelope_without_a_type_is_an_error() {
-    assert!(from_json(r#"{"__value":[1]}"#).is_err());
-    assert!(from_json("{}").is_err());
+    assert!(error_of(r#"{"__value":[1]}"#).contains(r#"has no "__type""#));
+    assert!(error_of("{}").contains("non-empty envelope object"));
 }
 
 #[test]
 fn json_that_would_dump_to_an_invalid_stream_is_rejected() {
-    for json in [
-        r#"{"__type":"object","__class":"","__members":[]}"#,
-        r#"{"__type":"class","__value":""}"#,
-        r#"{"__type":"object","__class":"Foo","__members":[],"__flags":["user_class"]}"#,
-        r#"{"__type":"class","__value":"Foo","__flags":["user_class"],"__class":"Bar"}"#,
-        r#"{"__type":"array","__value":[],"__flags":["data"]}"#,
-        r#"{"__type":"bytes","__value":"AQI=","__extensions":["M"],"__ivars":[["",0]]}"#,
-        r#"{"__type":"symbol","__value":"a","__extensions":["M"]}"#,
-        r#"{"__type":"str","__value":"x","__encoding":"UTF-8","__flags":["user_class","user_defined"],"__class":"A"}"#,
+    for (json, message) in [
+        (r#"{"__type":"object","__class":"","__members":[]}"#, "empty class name"),
+        (r#"{"__type":"class","__value":""}"#, "empty class or module path"),
+        (
+            r#"{"__type":"object","__class":"Foo","__members":[],"__flags":["user_class"]}"#,
+            r#""user_class" is only valid on"#,
+        ),
+        (
+            r#"{"__type":"class","__value":"Foo","__flags":["user_class"],"__class":"Bar"}"#,
+            r#""user_class" is only valid on"#,
+        ),
+        (
+            r#"{"__type":"array","__value":[],"__flags":["data"]}"#,
+            r#"unknown flag "data""#,
+        ),
+        (
+            r#"{"__type":"bytes","__value":"AQI=","__extensions":["M"],"__ivars":[["",0]]}"#,
+            r#"cannot have "__ivars""#,
+        ),
+        (
+            r#"{"__type":"symbol","__value":"a","__extensions":["M"]}"#,
+            r#"cannot have "__extensions""#,
+        ),
+        (
+            r#"{"__type":"str","__value":"x","__encoding":"UTF-8","__flags":["user_class","user_defined"],"__class":"A"}"#,
+            "exclude each other",
+        ),
+        // A flag that needs a class, without one, used to index the symbol table with `u32::MAX` when dumped.
+        (
+            r#"{"__type":"bytes","__value":[1,2],"__flags":["user_class"]}"#,
+            r#"need a "__class""#,
+        ),
+        (
+            r#"{"__type":"bytes","__value":[1,2],"__flags":["user_defined"]}"#,
+            r#"need a "__class""#,
+        ),
+        // `user_defined` reads a blob, which only a bytes value has.
+        (
+            r#"{"__type":"array","__value":[],"__class":"Foo","__flags":["user_defined"]}"#,
+            r#""user_defined" is only valid on"#,
+        ),
+        (
+            r#"{"__type":"array","__value":[],"__class":"","__flags":["user_class"]}"#,
+            "empty class name",
+        ),
+        (
+            r#"{"__type":"bytes","__value":"","__class":"","__flags":["user_defined"]}"#,
+            "empty class name",
+        ),
     ] {
-        assert!(from_json(json).is_err(), "{json}");
+        assert!(error_of(json).contains(message), "{json}");
     }
 }
 
@@ -119,6 +161,29 @@ fn base64_must_be_padded_and_clean() {
     assert_eq!(decode("A==="), None);
     assert_eq!(decode("=QID"), None);
     assert_eq!(decode("AQID\n"), None);
+    // Non-zero trailing bits in padded quads are non-canonical.
+    assert_eq!(decode("AB=="), None);
+    assert_eq!(decode("AAB="), None);
+}
+
+#[test]
+fn ascii_8bit_strings_keep_their_encoding_across_json() {
+    let mut arena = Arena::builder();
+    let by_id = arena
+        .push_str_with_encoding(b"hello".to_vec(), marshal_rs::ENCODING_ASCII_8BIT)
+        .unwrap();
+    let by_name = arena.push_str_with_encoding_name(b"world".to_vec(), b"ASCII-8BIT");
+    let both = arena.push_array(&[by_id, by_name]).unwrap();
+    arena.set_root(both);
+
+    let json = serde_json::to_string(&arena).unwrap();
+    let back = from_json(&json).unwrap();
+    assert_eq!(dump(&back), dump(&arena));
+    let from_str_tag = from_json(r#"{"__type":"str","__encoding":"ASCII-8BIT","__value":"hello"}"#).unwrap();
+    assert_eq!(
+        ValueRef::root(&from_str_tag).encoding_id(),
+        Some(marshal_rs::ENCODING_ASCII_8BIT)
+    );
 }
 
 /// Names and text that are not UTF-8 are written as `{"__base64": ...}` / base64 text and read back exactly;

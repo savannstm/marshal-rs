@@ -4,10 +4,15 @@
 //! Object links (`@n`) resolve through `Arena::resolve_link`.
 
 use crate::{
-    arena::{Arena, Flags, Kind, SymId, ValueId},
+    arena::{Arena, Flags, Kind, Node, SymId, ValueId},
     reader::{ReadError, Reader, Span, SymbolEncoding, Token},
+    wire::RubyVersion,
 };
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 /// Loads a Marshal byte stream.
 ///
@@ -15,18 +20,25 @@ use alloc::{borrow::Cow, vec::Vec};
 ///
 /// Returns [`ReadError`] if `bytes` isn't a well-formed Marshal 4.8 stream.
 pub fn load(bytes: &[u8]) -> Result<Arena<'_>, ReadError> {
-    let mut arena = Arena::new();
-    let mut symbol_spans: Vec<Span> = Vec::new();
-    let mut reader = Reader::new(bytes, &mut symbol_spans)?;
-    let root = build(&mut reader, &mut arena)?;
-    arena.root = root;
-    arena.finish_load();
-    if reader.remaining() != 0 {
-        return Err(ReadError::TrailingData {
-            offset: reader.position(),
-        });
+    let (arena, len) = load_first(bytes, None)?;
+    if len != bytes.len() {
+        return Err(ReadError::TrailingData { offset: len });
     }
     Ok(arena)
+}
+
+/// Loads a Marshal byte stream as Ruby `version` does, as far as the bytes alone can tell.
+///
+/// What that Ruby refuses is an error, and what every Ruby accepts but [`load`] does not is accepted: negative
+/// instance variable counts, `extend` on `nil`, `true` and `false`, and bytes after the value, which are ignored.
+/// Nothing that needs the classes is checked, and no text is validated. The arena remembers the version, which its
+/// builder methods then follow.
+///
+/// # Errors
+///
+/// Returns [`ReadError`] if `bytes` doesn't start with a Marshal 4.8 stream that Ruby `version` would take.
+pub fn load_as(bytes: &[u8], version: RubyVersion) -> Result<Arena<'_>, ReadError> {
+    load_first(bytes, Some(version)).map(|(arena, _)| arena)
 }
 
 /// Loads every Marshal stream concatenated in `bytes`, such as an RPG Maker XP/VX/VX Ace save file
@@ -34,23 +46,47 @@ pub fn load(bytes: &[u8]) -> Result<Arena<'_>, ReadError> {
 ///
 /// # Errors
 ///
-/// Returns [`ReadError`] if any of the streams isn't a well-formed Marshal 4.8 stream.
+/// Returns [`ReadError`] if any of the streams isn't a well-formed Marshal 4.8 stream. Its offset counts from
+/// the start of that stream, not of `bytes`.
 pub fn load_many(bytes: &[u8]) -> Result<Vec<Arena<'_>>, ReadError> {
+    load_all(bytes, None)
+}
+
+/// [`load_many`], reading each stream as [`load_as`] does.
+///
+/// # Errors
+///
+/// Returns [`ReadError`] if any of the streams isn't a Marshal 4.8 stream that Ruby `version` would take. Its
+/// offset counts as for [`load_many`].
+pub fn load_many_as(bytes: &[u8], version: RubyVersion) -> Result<Vec<Arena<'_>>, ReadError> {
+    load_all(bytes, Some(version))
+}
+
+fn load_all(bytes: &[u8], version: Option<RubyVersion>) -> Result<Vec<Arena<'_>>, ReadError> {
     let mut arenas = Vec::new();
     let mut offset = 0;
 
     while offset < bytes.len() {
-        let mut arena = Arena::new();
-        let mut symbol_spans: Vec<Span> = Vec::new();
-        let mut reader = Reader::new(&bytes[offset..], &mut symbol_spans)?;
-        let root = build(&mut reader, &mut arena)?;
-        arena.root = root;
-        arena.finish_load();
-        offset += reader.position();
+        let (arena, len) = load_first(&bytes[offset..], version)?;
+        offset += len;
         arenas.push(arena);
     }
 
     Ok(arenas)
+}
+
+/// Loads the stream at the start of `bytes`, and says how many bytes it took.
+fn load_first(bytes: &[u8], version: Option<RubyVersion>) -> Result<(Arena<'_>, usize), ReadError> {
+    let mut arena = Arena::new();
+    arena.version = version;
+    let mut symbol_spans: Vec<Span> = Vec::new();
+    let mut reader = Reader::new(bytes, &mut symbol_spans)?;
+    if let Some(version) = version {
+        reader.set_version(version);
+    }
+    arena.root = build(&mut reader, &mut arena)?;
+    arena.finish_load();
+    Ok((arena, reader.position()))
 }
 
 /// A pending resume point in the iterative builder; see the module doc for the algorithm.
@@ -114,7 +150,10 @@ enum Bubble {
 }
 
 fn build<'a>(reader: &mut Reader<'a, '_>, arena: &mut Arena<'a>) -> Result<ValueId, ReadError> {
-    let mut scratch = Scratch::default();
+    let mut scratch = Scratch {
+        version: arena.version,
+        ..Scratch::default()
+    };
     let mut stack: Vec<Frame> = Vec::new();
     let mut resolved = read_value(reader, arena, &mut stack, &mut scratch)?;
 
@@ -156,15 +195,12 @@ fn read_value<'a>(
     loop {
         let token = reader.next()?;
         match token {
-            Token::Nil => return Ok(arena.push_node(scalar(Kind::Nil))),
-            Token::True => return Ok(arena.push_node(scalar(Kind::True))),
-            Token::False => return Ok(arena.push_node(scalar(Kind::False))),
+            Token::Nil => return Ok(arena.push_node(Node::new(Kind::Nil))),
+            Token::True => return Ok(arena.push_node(Node::new(Kind::True))),
+            Token::False => return Ok(arena.push_node(Node::new(Kind::False))),
 
-            Token::Fixnum(value) => {
-                let mut node = scalar(Kind::Fixnum);
-                node.a = value as u32;
-                return Ok(arena.push_node(node));
-            }
+            // Outside Ruby's range this is a bignum; it takes no object-link slot either way.
+            Token::Fixnum(value) => return Ok(arena.push_fixnum(value)),
 
             Token::Link(idx) => {
                 return arena.resolve_link(idx).ok_or(ReadError::UnknownObjectLink { idx });
@@ -179,7 +215,7 @@ fn read_value<'a>(
                 if scratch.symbol_values[sym] != ValueId::MAX {
                     return Ok(scratch.symbol_values[sym]);
                 }
-                let mut node = scalar(Kind::Symbol);
+                let mut node = Node::new(Kind::Symbol);
                 node.a = sym as u32;
                 let id = arena.push_node(node);
                 scratch.symbol_values[sym] = id;
@@ -189,7 +225,7 @@ fn read_value<'a>(
             Token::Bignum { negative, magnitude_le } => {
                 let magnitude = crate::bignum::normalize_magnitude(magnitude_le);
                 let blob = arena.push_blob(Cow::Borrowed(magnitude));
-                let mut node = scalar(Kind::Bignum);
+                let mut node = Node::new(Kind::Bignum);
                 node.a = blob;
                 // Zero is never negative.
                 if negative && !magnitude.is_empty() {
@@ -201,17 +237,14 @@ fn read_value<'a>(
             }
 
             Token::Float(ascii) => {
-                let blob = arena.push_blob(Cow::Borrowed(ascii));
-                let mut node = scalar(Kind::Float);
-                node.a = blob;
-                let id = arena.push_node(node);
+                let id = arena.push_float_read(Cow::Borrowed(ascii));
                 arena.push_link_entry(id);
                 return Ok(id);
             }
 
             Token::Str(bytes) => {
                 let blob = arena.push_blob(Cow::Borrowed(bytes));
-                let mut node = scalar(Kind::Bytes);
+                let mut node = Node::new(Kind::Bytes);
                 node.a = blob;
                 let id = arena.push_node(node);
                 arena.push_link_entry(id);
@@ -220,7 +253,7 @@ fn read_value<'a>(
 
             Token::Regexp { source, options } => {
                 let blob = arena.push_blob(Cow::Borrowed(source));
-                let mut node = scalar(Kind::Regexp);
+                let mut node = Node::new(Kind::Regexp);
                 node.a = blob;
                 node.b = u32::from(options);
                 let id = arena.push_node(node);
@@ -230,7 +263,7 @@ fn read_value<'a>(
 
             Token::Class(bytes) => {
                 let blob = arena.push_blob(Cow::Borrowed(bytes));
-                let mut node = scalar(Kind::Class);
+                let mut node = Node::new(Kind::Class);
                 node.a = blob;
                 let id = arena.push_node(node);
                 arena.push_link_entry(id);
@@ -240,7 +273,7 @@ fn read_value<'a>(
             Token::Module(bytes) | Token::OldModule(bytes) => {
                 let old = matches!(token, Token::OldModule(_));
                 let blob = arena.push_blob(Cow::Borrowed(bytes));
-                let mut node = scalar(Kind::Module);
+                let mut node = Node::new(Kind::Module);
                 node.a = blob;
                 if old {
                     node.flags = node.flags.with(Flags::OLD_MODULE);
@@ -253,7 +286,7 @@ fn read_value<'a>(
             Token::UserDefined { class, data } => {
                 let sym = scratch.symbol(reader, arena, class)?;
                 let blob = arena.push_blob(Cow::Borrowed(data));
-                let mut node = scalar(Kind::Bytes);
+                let mut node = Node::new(Kind::Bytes);
                 node.class = sym;
                 node.a = blob;
                 node.flags = node.flags.with(Flags::USER_DEFINED);
@@ -278,7 +311,7 @@ fn read_value<'a>(
             Token::BeginArray(len) => {
                 owe(&mut scratch.owed, (len as usize).saturating_sub(1), reader)?;
                 let start = arena.reserve_children(len as usize);
-                let mut node = scalar(Kind::Array);
+                let mut node = Node::new(Kind::Array);
                 node.a = start;
                 node.b = len;
                 let id = arena.push_node(node);
@@ -297,7 +330,7 @@ fn read_value<'a>(
                 let extra = usize::from(has_default);
                 owe(&mut scratch.owed, (len as usize * 2 + extra).saturating_sub(1), reader)?;
                 let start = arena.reserve_children(len as usize * 2 + extra);
-                let mut node = scalar(Kind::Hash);
+                let mut node = Node::new(Kind::Hash);
                 node.a = start;
                 node.b = len;
                 if has_default {
@@ -319,34 +352,16 @@ fn read_value<'a>(
                 }
             }
 
-            Token::BeginStruct { class, len } => {
+            Token::BeginStruct { class, len } | Token::BeginObject { class, len } => {
+                let kind = if matches!(token, Token::BeginStruct { .. }) {
+                    Kind::Struct
+                } else {
+                    Kind::Object
+                };
                 let sym = scratch.symbol(reader, arena, class)?;
                 owe(&mut scratch.owed, (len as usize).saturating_sub(1), reader)?;
                 let start = arena.reserve_members(len as usize);
-                let mut node = scalar(Kind::Struct);
-                node.class = sym;
-                node.a = start;
-                node.b = len;
-                let id = arena.push_node(node);
-                arena.push_link_entry(id);
-                scratch.flush(arena);
-                if len == 0 {
-                    return Ok(id);
-                }
-                let name = read_member_name(reader, arena, scratch)?;
-                stack.push(Frame::MemberValue {
-                    id,
-                    slot: 0,
-                    remaining: len,
-                    name,
-                });
-            }
-
-            Token::BeginObject { class, len } => {
-                let sym = scratch.symbol(reader, arena, class)?;
-                owe(&mut scratch.owed, (len as usize).saturating_sub(1), reader)?;
-                let start = arena.reserve_members(len as usize);
-                let mut node = scalar(Kind::Object);
+                let mut node = Node::new(kind);
                 node.class = sym;
                 node.a = start;
                 node.b = len;
@@ -372,7 +387,7 @@ fn read_value<'a>(
                 } else {
                     Flags::DATA
                 };
-                let mut node = scalar(Kind::Nil);
+                let mut node = Node::new(Kind::Nil);
                 node.flags = flag;
                 node.class = sym;
                 let id = arena.push_node(node);
@@ -414,13 +429,17 @@ fn apply_frame<'a>(
     Ok(match frame {
         Frame::DecorateUClass { class } => {
             let mut node = *arena.node(resolved);
-            // Ruby only ever writes `C` for a string, regexp, array or hash (and never twice).
+            // Ruby only ever writes `C` for a string, regexp, array or hash, and twice only for a hash subclass that
+            // compares by identity: `C:Sub C:Hash {`.
             let builtin = matches!(node.kind, Kind::Bytes | Kind::Regexp | Kind::Array | Kind::Hash);
-            if !builtin
-                || node
-                    .flags
-                    .intersects(Flags::USER_DEFINED.with(Flags::USER_CLASS).with(Flags::WRAPPER))
-            {
+            let identity = node.kind == Kind::Hash
+                && node.flags.contains(Flags::USER_CLASS)
+                && node.bits & Node::IDENTITY_SUBCLASS == 0
+                && arena.symbol_bytes(node.class) == b"Hash";
+            let excluded = Flags::USER_DEFINED.with(Flags::USER_CLASS).with(Flags::WRAPPER);
+            if identity {
+                node.bits |= Node::IDENTITY_SUBCLASS;
+            } else if !builtin || node.flags.intersects(excluded) {
                 return Err(ReadError::Unsupported(
                     "subclass marker on a value that is not a plain built-in",
                 ));
@@ -432,12 +451,19 @@ fn apply_frame<'a>(
         }
 
         Frame::DecorateExtended { module } => {
-            // An immediate (or the node every use of a symbol shares) cannot be extended.
-            if !arena.can_carry_extras(resolved) {
+            // An immediate (or the node every use of a symbol shares) cannot be extended. Every Ruby does take an
+            // extended `nil`, `true` or `false`, though none writes one.
+            let immediate = matches!(arena.node(resolved).kind, Kind::Nil | Kind::True | Kind::False);
+            if !(arena.can_carry_extras(resolved) || immediate && scratch.version.is_some()) {
                 return Err(ReadError::Unsupported(
                     "extend marker on nil, a boolean, a fixnum or a symbol",
                 ));
             }
+            refuse(
+                scratch
+                    .version
+                    .and_then(|version| arena.extension_refusal(version, resolved)),
+            )?;
             arena.add_extension(resolved, module);
             let mut node = *arena.node(resolved);
             node.flags = node.flags.with(Flags::EXTENDED);
@@ -452,7 +478,18 @@ fn apply_frame<'a>(
 
         Frame::IvarWrap => {
             let count = reader.next_ivar_count()?;
+            refuse(
+                scratch
+                    .version
+                    .and_then(|version| arena.ivar_wrap_refusal(version, resolved, count)),
+            )?;
             if count == 0 {
+                // Ruby 1.8 writes this around a `marshal_dump` value; elsewhere it says nothing and is dropped.
+                let mut node = *arena.node(resolved);
+                if node.flags.intersects(Flags::WRAPPER) {
+                    node.bits |= Node::EMPTY_IVARS;
+                    arena.set_node(resolved, node);
+                }
                 scratch.number_unnumbered(arena, resolved);
                 Bubble::Done(resolved)
             } else {
@@ -471,7 +508,8 @@ fn apply_frame<'a>(
             remaining,
             name,
         } => {
-            apply_ivar_pair(arena, target, name, resolved);
+            refuse_ivar(arena, scratch, target, name, resolved)?;
+            apply_ivar_pair(arena, scratch, target, name, resolved);
             let remaining = remaining - 1;
             if remaining == 0 {
                 scratch.number_unnumbered(arena, target);
@@ -565,6 +603,10 @@ fn apply_frame<'a>(
             remaining,
             name,
         } => {
+            // An object's members are its instance variables, so the same rules hold.
+            if arena.node(id).kind == Kind::Object {
+                refuse_ivar(arena, scratch, id, name, resolved)?;
+            }
             let start = arena.node(id).a;
             arena.members[start as usize + slot as usize] = (name, resolved);
             let remaining = remaining - 1;
@@ -585,70 +627,109 @@ fn apply_frame<'a>(
     })
 }
 
-/// Applies one already-read ivar to `target`. Only `E`/`encoding` on a bytes or regexp target have effect;
-/// other ivars are read (to keep the cursor right) and discarded. The bytes are never checked.
-fn apply_ivar_pair(arena: &mut Arena<'_>, target: ValueId, name: SymId, value: ValueId) {
+/// The error for what the version being loaded refuses, if it does.
+fn refuse(reason: Option<&'static str>) -> Result<(), ReadError> {
+    reason.map_or(Ok(()), |reason| Err(ReadError::Unsupported(reason)))
+}
+
+fn refuse_ivar(
+    arena: &Arena<'_>,
+    scratch: &Scratch,
+    target: ValueId,
+    name: SymId,
+    value: ValueId,
+) -> Result<(), ReadError> {
+    refuse(
+        scratch
+            .version
+            .and_then(|version| arena.ivar_refusal(version, target, arena.symbol_bytes(name), arena.node(value).kind)),
+    )
+}
+
+/// Applies one already-read ivar to `target`: `E`/`encoding` tag a string or regexp, others are kept beside the
+/// value, and those on a shared node are dropped. The bytes are never checked.
+fn apply_ivar_pair(arena: &mut Arena<'_>, scratch: &mut Scratch, target: ValueId, name: SymId, value: ValueId) {
     let node = *arena.node(target);
     // A symbol's own ivar is its encoding, which the symbol table does not keep; and the node of a
     // symbol, like those of `nil` and the booleans, is shared between every use of it.
     if !arena.can_carry_extras(target) {
         return;
     }
-    let taggable = matches!(node.kind, Kind::Bytes | Kind::Regexp);
+    let taggable = matches!(node.kind, Kind::Bytes | Kind::Str | Kind::Regexp);
+    let value_kind = arena.node(value).kind;
+    let flag = matches!(value_kind, Kind::True | Kind::False);
+    let string = matches!(value_kind, Kind::Bytes | Kind::Str);
     match arena.symbol_bytes(name) {
-        // `:E => true` means UTF-8, `:E => false` means US-ASCII.
-        b"E" if taggable => {
-            let id = if arena.node(value).kind == Kind::True {
+        // `:E => true` means UTF-8, `:E => false` means US-ASCII. Any other value is an ordinary ivar.
+        b"E" if taggable && flag => {
+            let id = if value_kind == Kind::True {
                 crate::encoding::ENCODING_UTF_8
             } else {
                 crate::encoding::ENCODING_US_ASCII
             };
-            tag_encoding(arena, target, node, id);
+            tag_encoding(arena, target, node, id, None);
         }
-        b"encoding" if taggable => {
+        b"encoding" if taggable && string => {
             let value_node = *arena.node(value);
-            if matches!(value_node.kind, Kind::Bytes | Kind::Str) {
-                let encoding_name = arena.blob(value_node.a).to_vec();
-                if let Some(id) = crate::encoding::encoding_id(&encoding_name) {
-                    tag_encoding(arena, target, node, id);
-                } else {
-                    let blob = arena.push_blob(Cow::Owned(encoding_name));
-                    tag_encoding(arena, target, node, crate::encoding::ENCODING_CUSTOM);
-                    arena.add_custom_encoding(target, blob);
-                }
+            if value_node.kind == Kind::Bytes
+                && value_node.flags == Flags::NONE
+                && value_node.class == crate::arena::NO_SYM
+                && !scratch.ivar_targets.contains(&value)
+                && scratch.named.insert(value)
+            {
+                arena.name_nodes.push(value);
+            }
+            if let Some(id) = crate::encoding::encoding_id(arena.blob(value_node.a)) {
+                tag_encoding(arena, target, node, id, None);
+            } else {
+                let blob = scratch.custom_name(arena, value_node.a);
+                tag_encoding(arena, target, node, crate::encoding::ENCODING_CUSTOM, Some(blob));
             }
         }
-        // The encoding of an already tagged string: nothing more to record.
-        b"E" | b"encoding" if node.kind == Kind::Str => {}
-        _ => arena.extra_ivars.push((target, name, value)),
+        _ => {
+            scratch.ivar_targets.insert(target);
+            arena.extra_ivars.push((target, name, value));
+        }
     }
 }
 
-/// Stamps `id` as `target`'s declared encoding. For a `Bytes` value this also promotes it to `Kind::Str`;
-/// for `Regexp` only the encoding byte (packed above the option bits) changes.
-fn tag_encoding(arena: &mut Arena<'_>, target: ValueId, node: crate::arena::Node, id: u8) {
+/// Stamps `id` as `target`'s declared encoding. For `Bytes`/`Str`, `ASCII-8BIT` keeps/restores `Kind::Bytes`
+/// and any other encoding sets `Kind::Str`; for `Regexp` only the encoding byte changes.
+#[allow(clippy::cast_possible_truncation)] // `Str` stores `id: u8` in `b`; `Regexp` packs `id` in byte 1 of `b`.
+fn tag_encoding(arena: &mut Arena<'_>, target: ValueId, node: Node, id: u8, custom: Option<u32>) {
     let mut updated = node;
-    match node.kind {
-        Kind::Bytes => {
+    let was_custom = match node.kind {
+        // A binary string is `Bytes`, whether or not the stream says so.
+        Kind::Bytes if id == crate::encoding::ENCODING_ASCII_8BIT => return,
+        Kind::Bytes | Kind::Str if id == crate::encoding::ENCODING_ASCII_8BIT => {
+            updated.kind = Kind::Bytes;
+            updated.b = 0;
+            node.kind == Kind::Str && node.b as u8 == crate::encoding::ENCODING_CUSTOM
+        }
+        Kind::Bytes | Kind::Str => {
             updated.kind = Kind::Str;
             updated.b = u32::from(id);
+            node.kind == Kind::Str && node.b as u8 == crate::encoding::ENCODING_CUSTOM
         }
         Kind::Regexp => {
             updated.b = (node.b & 0xFF) | (u32::from(id) << 8);
+            (node.b >> 8) as u8 == crate::encoding::ENCODING_CUSTOM
         }
-        _ => unreachable!("apply_ivar_pair only calls this for Bytes/Regexp targets"),
+        _ => unreachable!("apply_ivar_pair only calls this for Bytes/Str/Regexp targets"),
+    };
+    if was_custom {
+        arena.replace_custom_encoding(target, custom);
+    } else if let Some(blob) = custom {
+        arena.add_custom_encoding(target, blob);
     }
     arena.set_node(target, updated);
-}
-
-#[inline]
-const fn scalar(kind: Kind) -> crate::arena::Node {
-    crate::arena::Node::scalar(kind)
 }
 
 /// Per-stream state of the builder.
 #[derive(Default)]
 struct Scratch {
+    /// The Ruby whose refusals apply, for [`load_as`].
+    version: Option<RubyVersion>,
     /// Elements the open containers still owe. Each takes at least one byte, so this is capped by the input size.
     owed: usize,
     /// The one `Symbol` value per [`SymId`], so a repeated symbol is a single node.
@@ -663,6 +744,12 @@ struct Scratch {
     /// `_dump` values read inside a `TYPE_IVAR` wrapper, which take their slot in the object-link table after
     /// their instance variables: see [`Scratch::number_unnumbered`].
     unnumbered: Vec<ValueId>,
+    /// The values in `Arena::extra_ivars` so far, which cannot serve as encoding names.
+    ivar_targets: BTreeSet<ValueId>,
+    /// The values in `Arena::name_nodes`, so that each is listed once.
+    named: BTreeSet<ValueId>,
+    /// The result of [`Scratch::custom_name`] for each source blob.
+    custom_names: BTreeMap<u32, u32>,
 }
 
 impl Scratch {
@@ -684,20 +771,18 @@ impl Scratch {
                 return Ok(id);
             }
         }
-        let (encoding, name) = match reader.last_symbol_encoding() {
+        let (encoding, custom) = match reader.last_symbol_encoding() {
             SymbolEncoding::Bare => (crate::encoding::ENCODING_ASCII_8BIT, None),
             SymbolEncoding::Utf8 => (crate::encoding::ENCODING_UTF_8, None),
             SymbolEncoding::UsAscii => (crate::encoding::ENCODING_US_ASCII, None),
             SymbolEncoding::Named(name) => {
-                let mut node = scalar(Kind::Bytes);
+                let mut node = Node::new(Kind::Bytes);
                 node.a = arena.push_blob(Cow::Borrowed(name));
                 let name_node = arena.push_node(node);
+                self.named.insert(name_node);
                 arena.name_nodes.push(name_node);
                 self.pending_name = Some(name_node);
-                (
-                    crate::encoding::encoding_id(name).unwrap_or(crate::encoding::ENCODING_CUSTOM),
-                    Some(name.to_vec()),
-                )
+                self.encoding_of_name(arena, node.a)
             }
             SymbolEncoding::NamedLink(idx) => {
                 let linked = arena.resolve_link(idx).ok_or(ReadError::UnknownObjectLink { idx })?;
@@ -705,15 +790,13 @@ impl Scratch {
                 if !matches!(node.kind, Kind::Bytes | Kind::Str) {
                     return Err(ReadError::Unsupported("symbol encoding that is not a string"));
                 }
-                let name = arena.blob(node.a).to_vec();
-                (
-                    crate::encoding::encoding_id(&name).unwrap_or(crate::encoding::ENCODING_CUSTOM),
-                    Some(name),
-                )
+                self.encoding_of_name(arena, node.a)
             }
         };
-        let custom = name.as_deref().filter(|_| encoding == crate::encoding::ENCODING_CUSTOM);
         let id = arena.intern_symbol_tagged(Cow::Borrowed(bytes), encoding, custom);
+        if reader.last_symbol_wrapped() && encoding == crate::encoding::ENCODING_ASCII_8BIT {
+            arena.mark_symbol_wrapped(id);
+        }
         // The reader numbers every symbol it reads, including the `E`/`encoding` inside a symbol's own wrapper,
         // which this never sees: those indexes stay unseen.
         if index >= self.symbol_ids.len() {
@@ -721,6 +804,23 @@ impl Scratch {
         }
         self.symbol_ids[index] = id;
         Ok(id)
+    }
+
+    /// The encoding id for the name in blob `source`, and the name's shared blob if the id is custom.
+    fn encoding_of_name(&mut self, arena: &mut Arena<'_>, source: u32) -> (u8, Option<u32>) {
+        crate::encoding::encoding_id(arena.blob(source)).map_or_else(
+            || (crate::encoding::ENCODING_CUSTOM, Some(self.custom_name(arena, source))),
+            |id| (id, None),
+        )
+    }
+
+    /// The shared blob of the custom encoding name in blob `source`. Remembered by index, so that a long name
+    /// is read once however many values link to it.
+    fn custom_name(&mut self, arena: &mut Arena<'_>, source: u32) -> u32 {
+        *self.custom_names.entry(source).or_insert_with(|| {
+            let name = arena.blobs[source as usize].clone();
+            arena.intern_encoding_name(name)
+        })
     }
 
     /// Gives `id` its slot in the object-link table if it is the `_dump` value waiting for one, now that its

@@ -18,6 +18,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # A missing Ruby fails the fixture and matrix tests. Jobs without the old Rubies opt out of them here; the Ruby jobs override it.
+  MARSHAL_SKIP_RUBIES: "1.8.1,1.8.7,1.9.2,1.9.3,2.7,3.3,3.4,matrix"
 
 jobs:
   lint:
@@ -28,12 +30,24 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # The release workflow tags from the commit message alone, and runs only if CI passes.
+      - name: Release version matches Cargo.toml
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, 'Release v')
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          TAG=$(printf '%s\n' "$MESSAGE" | grep -oE 'Release v[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | cut -d' ' -f2)
+          grep -qxF "version = \"${TAG#v}\"" Cargo.toml || { echo "Cargo.toml version doesn't match '$TAG'"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --workspace --all-features
 
   test:
     name: Test (${{ matrix.os }})
@@ -56,6 +70,13 @@ jobs:
       - run: cargo test --no-fail-fast --locked --all-features
       # The workspace root is the default member, so the C API's unit tests run only when named.
       - run: cargo test --no-fail-fast --locked --all-features -p marshal-rs-capi
+      - run: cargo run --locked --example basic
+      - name: Run YAML example
+        shell: bash
+        run: |
+          printf '\x04\x08{\x06:\x06ai\x06' > "$RUNNER_TEMP/yaml_sample.bin"
+          cargo run --locked --example yaml -- "$RUNNER_TEMP/yaml_sample.bin" "$RUNNER_TEMP/yaml_sample.yaml"
+          grep -q 'hash' "$RUNNER_TEMP/yaml_sample.yaml"
 
   features:
     name: Feature builds
@@ -67,10 +88,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The `serde` feature enables the fixture tests, which write data with real Ruby.
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
       - run: cargo check --locked --all-targets --no-default-features
-      # The README doctests need alloc, so the alloc run below covers them.
-      - run: cargo test --no-fail-fast --locked --no-default-features --tests
+      - run: cargo test --no-fail-fast --locked --no-default-features
       - run: cargo test --no-fail-fast --locked --no-default-features --features alloc
+      - run: cargo test --no-fail-fast --locked --no-default-features --features serde
       - name: C library without std
         run: cargo build --locked -p marshal-rs-capi --no-default-features
 
@@ -106,6 +131,18 @@ jobs:
       - run: cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal.h
       - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/capi/c_api
       - run: target/capi/c_api
+      - name: C API test without std (HostAlloc)
+        run: |
+          cargo build --locked -p marshal-rs-capi --no-default-features --target-dir target/nostd
+          cc -std=c11 -Wall -Wextra -Werror -DMRS_TEST_NO_STD -Itarget/capi capi/tests/c_api.c target/nostd/debug/libmarshal_rs.a -lc -o target/capi/c_api_nostd
+          target/capi/c_api_nostd
+      - name: C JSON example without std (HostAlloc)
+        run: |
+          cc -std=c11 -c capi/examples/yyjson/yyjson.c -o target/capi/yyjson.o
+          cc -std=c11 -Wall -Wextra -Werror -Itarget/capi -Icapi/examples capi/examples/dump_to_json.c target/capi/yyjson.o target/nostd/debug/libmarshal_rs.a -lc -o target/capi/dump_to_json
+          printf '\x04\x08{\x06:\x06ai\x06' > target/capi/sample.bin
+          target/capi/dump_to_json target/capi/sample.bin target/capi/sample.json
+          grep -q '"__type":"hash"' target/capi/sample.json
 
   asan:
     name: AddressSanitizer
@@ -142,6 +179,9 @@ jobs:
           cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal.h
           clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -Itarget/capi capi/tests/c_api.c target/x86_64-unknown-linux-gnu/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/capi/c_api_asan
           target/capi/c_api_asan
+          cargo build -Zbuild-std=core,alloc --locked --target x86_64-unknown-linux-gnu --no-default-features -p marshal-rs-capi --target-dir target/nostd-asan
+          clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -DMRS_TEST_NO_STD -Itarget/capi capi/tests/c_api.c target/nostd-asan/x86_64-unknown-linux-gnu/debug/libmarshal_rs.a -lc -o target/capi/c_api_nostd_asan
+          target/capi/c_api_nostd_asan
 
   miri:
     name: Miri
@@ -193,15 +233,19 @@ jobs:
         run: |
           echo "RUBIES=$(cat "$RUNNER_TEMP/rubies/rubies.txt")" >> "$GITHUB_ENV"
           echo "RUBY187=$RUNNER_TEMP/rubies/1.8.7-p374/bin/ruby" >> "$GITHUB_ENV"
+          echo "RUBY193=$RUNNER_TEMP/rubies/1.9.3-p551/bin/ruby" >> "$GITHUB_ENV"
+          echo "RUBY278=$RUNNER_TEMP/rubies/2.7.8/bin/ruby" >> "$GITHUB_ENV"
+          echo "RUBY333=$RUNNER_TEMP/rubies/3.3.13/bin/ruby" >> "$GITHUB_ENV"
+          echo "RUBY3412=$RUNNER_TEMP/rubies/3.4.12/bin/ruby" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/rubies/4.0.9/bin" >> "$GITHUB_PATH"
       - name: Test the fixtures and the version matrix
         env:
-          # Without this, a Ruby build that failed leaves RUBIES empty and the matrix test passes with nothing tested.
-          MARSHAL_REQUIRE_RUBIES: "1"
-        run: cargo test --no-fail-fast --locked --all-features --test ruby_fixtures --test ruby_matrix
+          # install-rubies.sh builds 1.8.7 through 4.0.9 (not 1.8.1 or 1.9.2).
+          MARSHAL_SKIP_RUBIES: "1.8.1,1.9.2"
+        run: cargo test --no-fail-fast --locked --all-features --test ruby_fixtures --test ruby_matrix --test ruby_floats
 
   ruby-windows:
-    name: Ruby 1.8.7, 1.9.3, 2.7.8, 3.3.13 and 3.4.12 (Windows)
+    name: Ruby 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.13 and 3.4.12 (Windows)
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
@@ -210,7 +254,21 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # setup-ruby has no 1.8.7 on Windows: this is RubyInstaller's installer, checked against its SHA-256.
+      # setup-ruby has none of the 1.8 and 1.9 Rubies below on Windows. Each download is checked against its SHA-256.
+      # 1.8.1 (RPG Maker XP's Ruby) predates RubyInstaller: this is ruby-lang.org's own Windows build.
+      - name: Install Ruby 1.8.1
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\ruby-1.8.1-i386-mswin32.zip"
+          Invoke-WebRequest -Uri "https://cache.ruby-lang.org/pub/ruby/binaries/mswin32/ruby-1.8.1-i386-mswin32.zip" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "FD989A9B168B3BB459B3AF5ED629055FCB9FF6D3213BBD99A314AC7ACF01AB2D") {
+            throw "the Ruby 1.8.1 archive does not match its SHA-256"
+          }
+          $dir = "$env:RUNNER_TEMP\ruby181"
+          Expand-Archive -Path $archive -DestinationPath $dir
+          Add-Content -Path $env:GITHUB_ENV -Value "RUBY181=$dir\bin\ruby.exe"
+          & "$dir\bin\ruby.exe" -v
+      # RubyInstaller's installer.
       - name: Install Ruby 1.8.7
         shell: pwsh
         run: |
@@ -223,6 +281,20 @@ jobs:
           $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "the Ruby 1.8.7 installer exited with $($install.ExitCode)" }
           Add-Content -Path $env:GITHUB_ENV -Value "RUBY187=$dir\bin\ruby.exe"
+          & "$dir\bin\ruby.exe" -v
+      # 1.9.2 is RPG Maker VX Ace's Ruby.
+      - name: Install Ruby 1.9.2
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\rubyinstaller-1.9.2-p290.exe"
+          Invoke-WebRequest -Uri "https://github.com/oneclick/rubyinstaller/releases/download/ruby-1.9.2-p290/rubyinstaller-1.9.2-p290.exe" -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne "A64F80A6257F02D164EE57150DCFEB4F666ABB45D5290469C8F2221B20B2A30F") {
+            throw "the Ruby 1.9.2 installer does not match its SHA-256"
+          }
+          $dir = "$env:RUNNER_TEMP\ruby192"
+          $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "the Ruby 1.9.2 installer exited with $($install.ExitCode)" }
+          Add-Content -Path $env:GITHUB_ENV -Value "RUBY192=$dir\bin\ruby.exe"
           & "$dir\bin\ruby.exe" -v
       - name: Install Ruby 1.9.3
         shell: pwsh
@@ -261,12 +333,12 @@ jobs:
           ruby-version: "4.0"
       - name: Note the version matrix
         shell: pwsh
-        run: Add-Content -Path $env:GITHUB_ENV -Value "RUBIES=$env:RUBY187;$env:RUBY193;$env:RUBY278;$env:RUBY333;$env:RUBY3412;$((Get-Command ruby).Source)"
-      # The interpreters come from RUBY187, RUBY193, RUBY278, RUBY333, RUBY3412 and RUBIES: a bad path fails the test, it does not skip it.
+        run: Add-Content -Path $env:GITHUB_ENV -Value "RUBIES=$env:RUBY181;$env:RUBY187;$env:RUBY192;$env:RUBY193;$env:RUBY278;$env:RUBY333;$env:RUBY3412;$((Get-Command ruby).Source)"
+      # The interpreters come from RUBY181, RUBY187, RUBY192, RUBY193, RUBY278, RUBY333, RUBY3412 and RUBIES: a bad path or a missing Ruby fails the test, it does not skip it.
       - name: Test the fixtures and the version matrix
         env:
-          MARSHAL_REQUIRE_RUBIES: "1"
-        run: cargo test --no-fail-fast --locked --all-features --test ruby_fixtures --test ruby_matrix
+          MARSHAL_SKIP_RUBIES: ""
+        run: cargo test --no-fail-fast --locked --all-features --test ruby_fixtures --test ruby_matrix --test ruby_floats
 
   wasm:
     name: WASM tests
@@ -296,6 +368,67 @@ jobs:
         run: |
           wasm-pack test --headless --chrome wasm --all-features 2>&1 | tee chrome.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' chrome.log
+      - name: Release build
+        run: wasm-pack build --release --target web wasm --locked
+      - name: Package the WASM build
+        run: rm -f wasm/pkg/.gitignore && tar -czf marshal-rs-wasm.tar.gz -C wasm/pkg .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-wasm
+          path: marshal-rs-wasm.tar.gz
+          if-no-files-found: error
+
+  dist:
+    name: C library (${{ matrix.target }})
+    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: std
+            flags: ""
+            libs: libmarshal_rs.so libmarshal_rs.a
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            variant: nostd
+            flags: --no-default-features
+            libs: libmarshal_rs.so libmarshal_rs.a
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: std
+            flags: ""
+            libs: marshal_rs.dll marshal_rs.dll.lib marshal_rs.lib marshal_rs.pdb
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            variant: nostd
+            flags: --no-default-features
+            libs: marshal_rs.dll marshal_rs.dll.lib marshal_rs.lib marshal_rs.pdb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cbindgen
+      - run: cargo build --locked --profile dist -p marshal-rs-capi ${{ matrix.flags }}
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p stage/include/marshal-rs stage/lib
+          cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output stage/include/marshal-rs/marshal.h
+          for lib in ${{ matrix.libs }}; do cp "target/dist/$lib" stage/lib/; done
+          cp LICENSE.md stage/
+          tar -czf "marshal-rs-${{ matrix.target }}-${{ matrix.variant }}.tar.gz" -C stage .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}-${{ matrix.variant }}
+          path: marshal-rs-${{ matrix.target }}-${{ matrix.variant }}.tar.gz
+          if-no-files-found: error
 
   fuzz:
     name: Fuzz (${{ matrix.target }})

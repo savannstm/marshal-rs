@@ -17,15 +17,6 @@ fn slice_sink_reports_full() {
     assert_eq!(w.write_nil(), Err(WriteError::BufferFull));
 }
 
-#[test]
-fn fixnum_roundtrip_bytes() {
-    let mut buf = [0u8; 8];
-    let mut w = Writer::new(SliceSink::new(&mut buf));
-    w.write_header().unwrap();
-    w.write_fixnum(1).unwrap();
-    assert_eq!(w.into_inner().written(), &[4, 8, b'i', 1 + 5]);
-}
-
 #[cfg(feature = "std")]
 #[test]
 fn io_sink_writes_what_the_vec_sink_does() {
@@ -45,6 +36,7 @@ fn scalar_primitives_write_their_bytes() {
     check(&[6], |w| w.write_int(1));
     check(&[0xfa], |w| w.write_int(-1));
     check(&[2, 0x2c, 0x01], |w| w.write_int(300));
+    check(&[0xfd, 0x90, 0xee, 0xfe], |w| w.write_int(-70_000));
     check(&[8], |w| w.write_len(3));
     check(b"0", |w| w.write_nil());
     check(b"T", |w| w.write_bool(true));

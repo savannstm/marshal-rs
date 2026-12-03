@@ -57,6 +57,9 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
         for &c in &quad[..4 - pad] {
             word = word << 6 | sextet(c)?;
         }
+        if word & ((1 << (2 * pad)) - 1) != 0 {
+            return None;
+        }
         word <<= 6 * pad;
         out.extend_from_slice(&word.to_be_bytes()[1..4 - pad]);
     }

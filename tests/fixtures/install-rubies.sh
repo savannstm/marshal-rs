@@ -15,10 +15,11 @@ if [ ! -x "$ruby_build/bin/ruby-build" ]; then
   git clone --depth 1 https://github.com/rbenv/ruby-build.git "$ruby_build"
 fi
 
-# GCC 14 rejects the implicit declarations and int conversions of the 1.8.7 and 1.9.3 sources. Their OpenSSL
+# GCC 14 rejects the implicit declarations and int conversions of the 1.8.7 and 1.9.3 sources, and miscompiles
+# Ruby 1.8.7 bigdecimal/bignum power arithmetic (`2**70`) without `-fno-strict-overflow`. Their OpenSSL
 # extension does not build against OpenSSL 3, so they are built without it. The -Wno-error= flags name only
 # warnings GCC 14 knows: GCC 13 (the ubuntu-24.04 runner) fails configure's compiler check on any unknown name.
-old_cflags="-O2 -std=gnu89 -fcommon -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
+old_cflags="-O2 -std=gnu89 -fcommon -fno-strict-overflow -Wno-error=implicit-int -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
 
 build_ruby() {
   local version=$1

@@ -2,12 +2,17 @@
 //! Drives the builder and mutation API with arbitrary ids, indexes and kinds: whatever it accepts must
 //! dump, and the dump must load again and dump to the same bytes.
 use libfuzzer_sys::fuzz_target;
-use marshal_rs::{dump, load, Arena};
+use marshal_rs::{Arena, dump, load};
 
 fuzz_target!(|data: &[u8]| {
     let mut arena = Arena::builder();
     for op in data.chunks(4) {
-        let [kind, a, b, c] = [op[0], *op.get(1).unwrap_or(&0), *op.get(2).unwrap_or(&0), *op.get(3).unwrap_or(&0)];
+        let [kind, a, b, c] = [
+            op[0],
+            *op.get(1).unwrap_or(&0),
+            *op.get(2).unwrap_or(&0),
+            *op.get(3).unwrap_or(&0),
+        ];
         // Ids are small on purpose, so most of them are real nodes and some are not.
         let (a, b, c) = (u32::from(a) % 24, u32::from(b) % 24, u32::from(c) % 24);
         let name = vec![b'A' + (a % 4) as u8];
@@ -39,7 +44,9 @@ fuzz_target!(|data: &[u8]| {
             25 => drop(arena.push_bignum(b % 2 == 0, vec![a as u8, b as u8, c as u8])),
             26 => drop(arena.push_regexp(name, c as u8)),
             27 => drop(arena.push_module(name, a % 2 == 0)),
-            28 => drop(arena.push_str_with_encoding_name(name, if b % 2 == 0 { &b"Shift_JIS"[..] } else { &b"Bogus"[..] })),
+            28 => drop(
+                arena.push_str_with_encoding_name(name, if b % 2 == 0 { &b"Shift_JIS"[..] } else { &b"Bogus"[..] }),
+            ),
             29 => drop(arena.push_symbol_with_encoding_name(name, &b"Bogus"[..])),
             30 => drop(arena.push_regexp_with_encoding_name(name, c as u8, &b"UTF-8"[..])),
             31 => drop(arena.set_array_string(a, b as usize % 4, String::from("y"))),
@@ -60,7 +67,11 @@ fuzz_target!(|data: &[u8]| {
             46 => drop(arena.set_encoding_name(a, if b % 2 == 0 { &b"Shift_JIS"[..] } else { &b"Bogus"[..] })),
             47 => drop(arena.set_fixnum_value(a, c as i32 - 12)),
             48 => drop(arena.take_bignum_magnitude(a)),
-            49 => drop(arena.take_float_ascii(a)),
+            49 => arena.set_mantissa_bytes(match c % 3 {
+                0 => None,
+                1 => Some(false),
+                _ => Some(true),
+            }),
             50 => drop(arena.take_regexp_source(a)),
             51 => drop(arena.take_class_path(a)),
             52 => drop(arena.take_module_path(a)),

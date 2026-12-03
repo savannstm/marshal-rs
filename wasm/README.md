@@ -1,77 +1,188 @@
 # marshal-rs-wasm
 
-WebAssembly bindings for [`marshal-rs`](https://github.com/savannstm/marshal-rs), a Ruby `Marshal` implementation.
+WebAssembly bindings for [`marshal-rs`](../README.md).
 
-> **I won't be continuing to publish this package on NPM.** NPM's 2FA is unbearable, and I don't want to keep up with this logging-in shitshow. I'm looking for someone to take over the package on NPM. Until then, [build from source](#build-from-source).
+## Installation
 
-## Install
+> **I won't be continuing to publish this package on NPM.** NPM has made their 2FA completely unbearable, and I don't want to participate in this logging-in shitshow anymore.
 
-Not published to NPM, so [build it from source](#build-from-source).
+Each [release](https://github.com/savannstm/marshal-rs/releases/latest) attaches the package as `marshal-rs-wasm.tar.gz`: the `--target web` build, with the JavaScript glue, types and `.wasm`. Extract it, and point the `marshal-rs-wasm` import at the extracted directory.
 
-## API
+To build it yourself, from the `wasm/` directory:
 
-```ts
-function load(bytes: Uint8Array): MarshalValue;
-function loadMany(bytes: Uint8Array): MarshalValue[];
-function dump(value: MarshalValue): Uint8Array;
-function dumpMany(values: MarshalValue[]): Uint8Array;
+```bash
+wasm-pack build --release --target web   # output in pkg/
 ```
-
-`load` parses one Marshal 4.8 stream into the envelope below; `loadMany` parses a file made of several concatenated streams (an RPG Maker save is one) into an array, and `dumpMany` is its inverse. `dump` serializes an envelope back. The types (`MarshalValue`, `MarshalEnvelope`, `MarshalError`) ship in the generated `.d.ts`.
-
-Everything throws a `MarshalError`: an `Error` with a `code` (`unexpected_eof`, `invalid_header`, `invalid_tag`, `symbol_table_full`, `unknown_symbol_link`, `unknown_object_link`, `length_overflow`, `negative_length`, `trailing_data`, `empty_name`, `unsupported`, or `invalid_envelope` for something that is not an envelope) and, where there is one, the byte `offset`.
-
-### Envelope shape
-
-`nil`/`true`/`false`/Fixnum decode as bare JS primitives (`null`/`true`/`false`/a number). Every other value becomes a plain object:
-
-```js
-{ __type: "array", __class: "MyArray", __flags: ["user_class"], __value: [1, 2, 3] }
-```
-
-- `__type` (always present): one of `bignum`, `float`, `bytes`, `str`, `symbol`, `regexp`, `array`, `hash`, `struct`, `object`, `class`, `module`, `user_marshal`, `data`. The last two are `marshal_dump` / `_dump_data` wrappers: `__class` is the wrapper's class and `__value` is the envelope of the value they returned.
-- `__class` (omitted if none): the declared class/module name.
-- `__flags` (omitted if empty): any of `old_module`, `user_class`, `user_defined`; an unknown flag is an error.
-- `__extensions` (omitted if empty): `Module#extend`ed module names, in stream order.
-- `__ivars` (omitted if empty): instance variables besides the encoding, an array of `[name, value]` pairs.
-- `__encoding` (`str`, `regexp` and `symbol` only; omitted for a string or regexp in the default `ASCII-8BIT`, and for a symbol whose tag is the one its bytes get anyway): the declared encoding's name (e.g. `"UTF-8"`, `"Shift_JIS"`). Nothing is transcoded, so a `str`'s `__value` is exactly the original bytes.
-- `__value`: the kind-specific payload. A hash's is an array of `[key, value]` pairs (keys aren't always strings). A `str`, `float`, `symbol` or `class`/`module` is a JS string when its bytes are valid UTF-8, otherwise a `Uint8Array`. Names (`__class`, `__extensions`, member and ivar names) follow the same rule, and so does `__encoding`. A name whose encoding tag is not the default one is `{"__name": <name>, "__encoding": <name>}` instead. A `bytes` value and a `regexp` source are always `Uint8Array`. `dump` also accepts a base64 string or a number array.
-- `__members` (struct/object only, instead of `__value`): an array of `[name, value]` pairs.
-- `__default` (hash only, when present): the hash's default value.
-
-Keys may come in any order.
-
-Object links and cycles are not preserved: shared or self-referential Ruby objects become independent copies on `load`, and `dump` always emits fresh objects.
 
 ## Usage
 
 ```ts
-import { readFile } from "node:fs/promises";
 import init, { load, dump } from "marshal-rs-wasm";
 
-await init(await readFile(new URL("./marshal_rs_wasm_bg.wasm", import.meta.resolve("marshal-rs-wasm"))));
+await init();
 
-const bytes = new Uint8Array(await readFile("./data.rvdata2"));
+const bytes = new Uint8Array(
+  await (await fetch("./data.rvdata2")).arrayBuffer(),
+);
 const value = load(bytes);
 console.log(value); // e.g. { __type: "array", __value: [1, { __type: "str", __value: "two" }] }
 
+const out = dump(value); // Uint8Array of Marshal bytes
+```
+
+`load` returns an envelope (see [Envelope](#envelope)); `dump` turns it back into Marshal bytes. Every function is synchronous once `init` has resolved.
+
+## Examples
+
+### Editing a value and writing it back
+
+```ts
 value.__value.push({ __type: "str", __value: "three" });
 const out = dump(value);
 ```
 
-Under Node/Bun, pass the `.wasm` bytes to `init()` explicitly:
+### Under Node or Bun
+
+Pass the `.wasm` bytes to `init()` explicitly:
 
 ```ts
 import { readFile } from "node:fs/promises";
 import init, { load, dump } from "marshal-rs-wasm";
 
 await init(
-  await readFile(new URL("./marshal_rs_wasm_bg.wasm", import.meta.resolve("marshal-rs-wasm"))),
+  await readFile(
+    new URL(
+      "./marshal_rs_wasm_bg.wasm",
+      import.meta.resolve("marshal-rs-wasm"),
+    ),
+  ),
 );
 ```
 
-## Build from source
+### Loading an RPG Maker save
 
-```bash
-wasm-pack build --release --target web   # output in pkg/
+A save file is several concatenated streams; `loadMany` returns one envelope per stream, and `dumpMany` writes them back as one file.
+
+```ts
+import { loadMany, dumpMany } from "marshal-rs-wasm";
+
+const streams = loadMany(bytes);
+const out = dumpMany(streams);
 ```
+
+### Converting between Ruby versions
+
+`load` with a `version` reads the data as that Ruby does; `dump` with a `version` writes what that Ruby writes, and `encoding` names the encoding for untagged strings and non-ASCII names.
+
+```ts
+const value = load(oldBytes, "1.8.7");
+const bytes = dump(value, "4.0", "UTF-8");
+```
+
+### Handling errors
+
+```ts
+import { load, type MarshalError } from "marshal-rs-wasm";
+
+try {
+  load(bytes);
+} catch (error) {
+  const { code, offset } = error as MarshalError;
+  console.error(code, offset);
+}
+```
+
+## API
+
+### Functions
+
+```ts
+export default function init(
+  module_or_path?: InitInput | Promise<InitInput>,
+): Promise<InitOutput>;
+export function initSync(module: SyncInitInput): InitOutput;
+
+export function load(
+  bytes: Uint8Array | number[],
+  version?: string | null,
+): MarshalValue;
+export function loadMany(
+  bytes: Uint8Array | number[],
+  version?: string | null,
+): MarshalValue[];
+export function dump(
+  value: MarshalValue,
+  version?: string | null,
+  encoding?: string | null,
+): Uint8Array;
+export function dumpMany(
+  values: MarshalValue[],
+  version?: string | null,
+  encoding?: string | null,
+): Uint8Array;
+```
+
+- `init` loads the `.wasm` module and must resolve before anything else is called. `initSync` does the same synchronously, for bytes you already have.
+- `load` parses one Marshal 4.8 stream. `loadMany` parses every stream concatenated in the input.
+- `dump` serializes one envelope; `dumpMany` serializes an array of them, concatenated, and is the inverse of `loadMany`.
+- `version` is a `RubyVersion` string, or omitted or `null` for none. With `load`, it makes the stream read as that Ruby does and refuses what that Ruby refuses. With `dump`, it rewrites the envelope into what that Ruby writes; the envelope is read as Ruby 4.0 data, and see [Ruby versions](../README.md#ruby-versions) for the rules.
+- `encoding` is used only with a `version` of 1.9 or later, to give untagged strings and non-ASCII names that encoding. An empty string or `null` gives them none.
+
+### Types
+
+```ts
+type MarshalValue = null | boolean | number | MarshalEnvelope;
+type MarshalName =
+  | string
+  | Uint8Array
+  | { __name: string | Uint8Array; __encoding: string | Uint8Array };
+type RubyVersion =
+  | "1.8.1"
+  | "1.8.7"
+  | "1.9.2"
+  | "1.9.3"
+  | "2.7"
+  | "3.3"
+  | "3.4"
+  | "4.0";
+
+interface MarshalError extends Error {
+  code: string;
+  offset?: number;
+}
+```
+
+`MarshalEnvelope` is described in [Envelope](#envelope). `MarshalName` is a class, module, member or ivar name: a string, or its bytes when they are not valid UTF-8.
+
+### Errors
+
+Every function throws a `MarshalError`: an `Error` with a `code` and, where there is one, the byte `offset`.
+
+| `code`                | Meaning                                                           | `offset` |
+| --------------------- | ----------------------------------------------------------------- | -------- |
+| `unexpected_eof`      | The input ends inside a value.                                    | yes      |
+| `invalid_header`      | Not a Marshal 4.8 stream (bad 2-byte header).                     | -        |
+| `invalid_tag`         | An unknown type tag.                                              | yes      |
+| `symbol_table_full`   | The symbol table capacity is exceeded.                            | -        |
+| `unknown_symbol_link` | A symbol link with no matching symbol.                            | -        |
+| `unknown_object_link` | An object link with no matching object.                           | -        |
+| `length_overflow`     | A declared length exceeds the remaining input.                    | -        |
+| `negative_length`     | A negative length.                                                | yes      |
+| `trailing_data`       | Bytes after the value, for `load` without a `version`.            | yes      |
+| `empty_name`          | An empty class or module name.                                    | yes      |
+| `unsupported`         | A construct the reader refuses, including what `version` refuses. | -        |
+| `unknown_version`     | A `version` that is not in the `RubyVersion` list.                | -        |
+| `invalid_envelope`    | The value given to `dump` is not an envelope.                     | -        |
+| `unconvertible`       | The `version` given to `dump` cannot load the value.              | -        |
+
+### Envelope
+
+The envelope's keys, rules and errors are described in the root README's [`serde`](../README.md#serde) section. In JavaScript:
+
+- `nil`, `true`, `false` and fixnums are `null`, `true`, `false` and a number.
+- There is no base64: text and names that are not valid UTF-8 are a `Uint8Array`, as are `bytes` values and `regexp` sources. `dump` also accepts a base64 string or a number array.
+- `dump` always emits fresh objects.
+
+## License
+
+Licensed under [WTFPL](https://www.wtfpl.net/).

@@ -1,6 +1,6 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use marshal_rs::{dump, load, Arena};
+use marshal_rs::{Arena, dump, load};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(arena) = serde_json::from_slice::<Arena<'static>>(data) {

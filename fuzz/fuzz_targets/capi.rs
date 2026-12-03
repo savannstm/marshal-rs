@@ -18,7 +18,8 @@ fn dump(arena: &MrsArena) -> Vec<u8> {
     let dumped = unsafe { mrs_dump(arena, &mut len) };
     // SAFETY: `mrs_dump` returns `len` initialized bytes, which stay valid until `mrs_buffer_free` below.
     let bytes = unsafe { slice::from_raw_parts(dumped, len) }.to_vec();
-    mrs_buffer_free(dumped, len);
+    // SAFETY: `(dumped, len)` is the pair `mrs_dump` returned, freed once.
+    unsafe { mrs_buffer_free(dumped, len) };
     bytes
 }
 
@@ -57,7 +58,9 @@ fn walk(arena: &MrsArena, root: MrsValueId) {
         }
 
         match mrs_kind(arena, id) {
-            MrsKind::Array => pending.extend((0..mrs_array_len(arena, id)).map(|index| mrs_array_get(arena, id, index))),
+            MrsKind::Array => {
+                pending.extend((0..mrs_array_len(arena, id)).map(|index| mrs_array_get(arena, id, index)))
+            }
             MrsKind::Hash => {
                 for index in 0..mrs_hash_len(arena, id) {
                     pending.push(mrs_hash_key_at(arena, id, index));
@@ -74,7 +77,9 @@ fn walk(arena: &MrsArena, root: MrsValueId) {
                     }
                     pending.push(mrs_member_value_at(arena, id, index));
                 }
-                pending.extend((0..mrs_extra_ivar_count(arena, id)).map(|index| mrs_extra_ivar_value_at(arena, id, index)));
+                pending.extend(
+                    (0..mrs_extra_ivar_count(arena, id)).map(|index| mrs_extra_ivar_value_at(arena, id, index)),
+                );
             }
             MrsKind::Bytes | MrsKind::Str | MrsKind::Symbol => {
                 let mut text: *const u8 = ptr::null();
@@ -134,7 +139,11 @@ fn build(data: &[u8]) {
 fuzz_target!(|data: &[u8]| {
     // Random bytes almost never start with the Marshal header, so the walk would rarely run. Half the inputs get one.
     let framed = [&[4u8, 8][..], data].concat();
-    let input = if data.first().is_some_and(|byte| byte % 2 == 0) { &framed[..] } else { data };
+    let input = if data.first().is_some_and(|byte| byte % 2 == 0) {
+        &framed[..]
+    } else {
+        data
+    };
 
     // SAFETY: `input` is a live slice, so its pointer is readable for `input.len()` bytes. A null `out_error` is allowed.
     let arena = unsafe { mrs_load(input.as_ptr(), input.len(), ptr::null_mut()) };

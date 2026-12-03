@@ -2,8 +2,6 @@
 
 **`marshal-rs` is a BLAZINGLY 🦀🦀 FAST 🔥🔥 `no_std`-capable Rust implementation of Ruby-lang's `Marshal` binary format.**
 
-Loaded values live in a flat `Arena` of 16-byte `Copy` nodes addressed by `u32` handles: object links resolve as index copies, cycles need no `Rc`/`RefCell`, and the tokenizer allocates nothing, so it runs on freestanding targets. If you're upgrading from v3, see [Upgrading from v3](#upgrading-from-v3).
-
 Ports:
 
 - [C API](./capi/) - C bindings, installable via `cargo-c`.
@@ -15,26 +13,28 @@ Ports:
 cargo add marshal-rs
 ```
 
-## Feature tiers
+## Features
 
-| Feature  | Pulls in | Gives you                                                                                                                                                                                                                                                    |
-| -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| _(none)_ | -        | `wire`/`reader`/`writer`: a `no_std`, allocation-free tokenizer and token writer over `&[u8]` / a fixed `&mut [u8]`. Genuinely freestanding - usable from embedded Rust or through `marshal-rs-capi` in a C/C++ project with no heap at the tokenizer level. |
-| `alloc`  | `alloc`  | `Arena`, `ValueRef`, `load`/`dump` - the DOM most users want.                                                                                                                                                                                                |
-| `std`    | `alloc`  | `std::io`-backed I/O.                                                                                                                                                                                                                                        |
-| `serde`  | `alloc`  | Streaming `Serialize`/`Deserialize` for `Arena` (JSON or any other serde format - see below).                                                                                                                                                                |
+| Feature  | Pulls in | Gives you                                                                                                                                                                                                                              |
+| -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| _(none)_ | -        | `wire`/`reader`/`writer`: a `no_std`, allocation-free tokenizer and token writer over `&[u8]` / a fixed `&mut [u8]`. Freestanding - usable from embedded Rust or through C API in a C/C++ project with no heap at the tokenizer level. |
+| `alloc`  | `alloc`  | `Arena`, `ValueRef`, `load`/`dump` - the DOM most users want.                                                                                                                                                                          |
+| `std`    | `alloc`  | `std::io`-backed I/O.                                                                                                                                                                                                                  |
+| `serde`  | `alloc`  | Streaming `Serialize`/`Deserialize` for `Arena` (JSON or any other serde format - see below).                                                                                                                                          |
 
 `std` and `serde` are enabled by default. Disable them for a leaner build:
 
 ```toml
-marshal-rs = { version = "4", default-features = false, features = ["alloc"] }
+marshal-rs = { version = "5", default-features = false, features = ["alloc"] }
 ```
 
 For genuinely freestanding use (no allocator at all), depend with `default-features = false` and use only `marshal_rs::{wire, reader, writer}`.
 
 ## The `Arena` model
 
-`load` returns an `Arena<'a>` that borrows strings, bignum digits and float text from the input buffer (`Cow<'a, [u8]>` under the hood), copying only what must outlive it. Call `.into_owned()` to detach it.
+Loaded values live in a flat `Arena` of 16-byte `Copy` nodes addressed by `u32` handles.
+
+`load` returns an `Arena<'a>` that borrows strings, bignum digits and mantissa bytes from the input buffer (`Cow<'a, [u8]>`), copying only what must outlive it. Call `.into_owned()` to detach it.
 
 Values are read through `ValueRef`, a cheap `Copy` cursor:
 
@@ -54,58 +54,86 @@ for item in root.array() {
 # Ok::<(), marshal_rs::ReadError>(())
 ```
 
-(`Arena` doesn't implement `core::ops::Index` - a `ValueRef` is constructed fresh on every call, so there's no stored value to hand back a `&Output` to. Use `ValueRef::at(index)` / `ValueRef::get("@ivar")` / `ValueRef::lookup(key)` instead of `v[i]` / `v["key"]`.)
-
-`dump(&arena)` writes it back to a `Vec<u8>` Marshal byte stream. It is infallible: the builder refuses ids that aren't nodes of the arena, so there is nothing to fail on. An arena nothing was pushed into dumps as `nil`.
-
-`Hash` lookups by key ([`ValueRef::lookup`], `lookup_symbol`) scan the entries. To look up many keys in one big hash, build an index once with `ValueRef::symbol_index()` (symbol-keyed entries by name).
+- There is no `core::ops::Index`, since a `ValueRef` is constructed on each call. Use `at(index)`, `get("@ivar")` or `lookup(key)`.
+- `lookup` and `lookup_symbol` scan the hash. For many lookups in one big hash, build `ValueRef::symbol_index()` once (symbol-keyed entries by name).
+- `dump(&arena)` writes the arena back to a `Vec<u8>`. It can't fail, since the builder refuses ids that aren't nodes of the arena. An empty arena dumps as `nil`.
 
 ### Instance variables and wrappers
 
-A string's or regexp's `E`/`encoding` instance variable becomes its declared encoding (below). Any other instance variable a value carried - on a string, or on an array, hash, object, ... - is kept and written back by `dump`; read them with `ValueRef::extra_ivars()`, add one with `Arena::push_extra_ivar`. A symbol keeps its own encoding too: Ruby wraps a non-ASCII symbol (a class name, a member name, a symbol value) in `TYPE_IVAR` with `E`/`encoding`. That tag is kept and written back as it was: UTF-8, `Shift_JIS`, ..., or none (as Ruby 1.8 streams and binary symbols have it; see [String encoding](#string-encoding)). `nil`, booleans, fixnums and symbols cannot carry instance variables or be `extend`ed (they are shared nodes), and the loader rejects such a marker.
-
-`extend`ed modules (`ValueRef::extensions()`) come in stream order, which matters: Ruby extends from the last listed module to the first. `Arena::push_extension` takes stream order too, so `obj.extend(A).extend(B)` is `push_extension(B)` then `push_extension(A)`. An `Object`'s instance variables are its members, so `push_extra_ivar` on one adds a member (only strings, arrays, structs and the like get a `TYPE_IVAR` wrapper). A non-ASCII class or module path built with `push_class` / `push_module` gets a UTF-8 tag, as Ruby writes it, when its bytes are UTF-8.
-
-Object numbering follows Ruby's, which `Marshal` links depend on: a value is numbered before what it holds, except a `_dump` string (`u`; after its class name and instance variables, so a `Time` after its zone) and a `marshal_dump` / `_dump_data` wrapper (after its class name). An encoding name a symbol carries is an object too, numbered at the point that follows from that.
-
-A `marshal_dump` / `_dump_data` result (`U` / `d`) is a _wrapper_ node holding only the wrapper's class, whose _body_ is a node of its own - with a class, `extend`s and instance variables that belong to it, not to the wrapper. Reading through a `ValueRef` sees through the wrapper to the body (`kind`, `array`, `as_str`, ... answer for the body), while `class_name`, `extensions` and `extra_ivars` describe the wrapper itself; `ValueRef::body()` steps to the body, `is_data()` / `is_user_marshal()` tell the two wrappers apart. Build one with `Arena::push_user_marshal` / `push_data`.
-
-A subclass of a built-in type (`C`, `ValueRef::is_user_class()`) is only valid on a string, regexp, array or hash, and a `_dump` string (`u`, `is_user_defined()`) only on bytes or a string; the loader rejects the marker on anything else, and `Arena::set_user_class` / `set_user_defined` refuse it.
+- **Instance variables.** A string's or regexp's `E`/`encoding` becomes its [declared encoding](#string-encoding). All others are kept and written back: read them with `ValueRef::extra_ivars()`, add one with `Arena::push_extra_ivar`. An `Object`'s instance variables are its members, so `push_extra_ivar` on one adds a member.
+- **Shared nodes.** `nil`, booleans, fixnums and symbols can't carry instance variables or be `extend`ed: `load` drops their instance variables and rejects an `extend` marker (`load_as` differs, see [Ruby versions](#ruby-versions)).
+- **`extend`.** `ValueRef::extensions()` and `Arena::push_extension` use stream order, and Ruby extends from the last listed module to the first: `obj.extend(A).extend(B)` is `push_extension(B)`, then `push_extension(A)`.
+- **Names.** A non-ASCII class or module path built with `push_class` / `push_module` gets a UTF-8 tag, as Ruby writes it, when its bytes are UTF-8.
+- **Object numbering** follows Ruby's, which `Marshal` links depend on: a value is numbered before what it holds, except a `_dump` string (`u`; numbered after its class name and instance variables, so a `Time` comes after its zone) and a `marshal_dump` / `_dump_data` wrapper (after its class name). An encoding name a symbol carries is numbered as an object too.
+- **Wrappers.** A `marshal_dump` / `_dump_data` result (`U` / `d`) is a node holding the wrapper's class, whose body is a separate node with its own class, `extend`s and instance variables. `ValueRef` reads through to the body (`kind`, `array`, `as_str`, ...), while `class_name`, `extensions` and `extra_ivars` describe the wrapper. `ValueRef::body()` steps to the body, and `is_user_marshal()` / `is_data()` tell the wrappers apart. Build one with `Arena::push_user_marshal` / `push_data`.
+- **Subclasses.** A built-in type's subclass (`C`, `is_user_class()`) is valid only on a string, regexp, array or hash, and `_dump` (`u`, `is_user_defined()`) only on bytes or a string. The loader, `Arena::set_user_class` and `set_user_defined` refuse anything else.
+- **Identity hashes** (Ruby 3.3+) are marked with the class `Hash`, after their own subclass if any: see `ValueRef::compare_by_identity` and `Arena::set_compare_by_identity`.
 
 ### In-place mutation
 
-An `Arena` can be mutated after loading. Two categories of methods apply:
+A loaded `Arena` can be mutated in two ways:
 
-- **Slot setters** (`set_array_*`/`set_hash_*`/`set_member_*`) repoint a container slot to a freshly-pushed value, leaving the old value itself untouched (now unreferenced but harmless garbage - the arena never reclaims).
-- **Content setters** (`set_*_content`/`set_str_content`/`set_string_text`/`set_str_with_encoding`/`set_fixnum_value`) overwrite a node's payload in place while keeping its `ValueId`. Every reference to that node - reachable from more than one container via Marshal's `@n` back-reference - sees the new content at once, exactly as though the object were mutated in Ruby.
+- **Slot setters** (`set_array_*` / `set_hash_*` / `set_member_*`) repoint one container's slot to another value. The old value stays in the arena, which never reclaims.
+- **Content setters** (`set_*_content` / `set_string_text` / `set_str_with_encoding` / `set_fixnum_value`) overwrite a node's payload and keep its `ValueId`, so every reference to it (Marshal's `@n` back-references) sees the change, as when mutating an object in Ruby. There is none for symbols, since an interned symbol is shared by every use of it, including ivar and class names.
 
-Every setter, and every `push_*` that takes ids, checks its input: a wrong kind, an index outside the container, or an id that isn't a node of the arena returns `None` (or `false`) and changes nothing. So do values Ruby could not read back (an unknown encoding id, an empty class name). A float's text is stored as it is, unchecked, since Ruby before 1.9 writes text that is not a plain number. There are no raw flag or class setters; `set_user_class`, `set_user_defined`, `push_user_marshal`, `push_data`, `push_extension` and `push_extra_ivar` are the checked ways to give a node those. A new `Arena::builder()` holds a `nil` root, so dumping it before `set_root` writes `nil`. Editing a wrapper's id edits its body.
+Setters and `push_*` functions:
 
-The distinction matters for shared values: `dump` records identity by `ValueId`, so a content setter updates every reference at once, while a slot setter updates only the container it was called on. There is no content setter for `Symbol`: rewriting an interned symbol's bytes would silently change every instance of it, including ivars and class names that share it.
+- Every setter, and every `push_*` that takes ids, returns `None` (or `false`) and changes nothing on a wrong kind, an index out of range or a foreign id. So do values no Ruby could read back (an unknown encoding id, an empty class name). What only some Rubies refuse is refused only by an arena from `Arena::builder_for` or `load_as`.
+- Fixnums are 31-bit: `push_fixnum` makes a bignum of a value outside `-2^30..2^30`, and `set_fixnum_value` refuses one.
+- Float text is stored unchecked, since Ruby before 1.9 writes text that is not a plain number. `push_f64` writes it from a number, and `as_f64` reads it as Ruby does, mantissa bytes included.
+- There are no raw flag or class setters: use `set_user_class`, `set_user_defined`, `push_user_marshal`, `push_data`, `push_extension` and `push_extra_ivar`.
+- A new `Arena::builder()` has a `nil` root. Editing a wrapper's id edits its body.
 
 ## String encoding
 
-This crate never transcodes or validates text: a loaded string's bytes are exactly what was on the wire. A string is `Kind::Str` (declared encoding) if it had an `E` or `encoding` ivar at load time, and `Kind::Bytes` (implicitly `ASCII-8BIT`) otherwise.
+The crate never transcodes or validates text: a loaded string's bytes are exactly those on the wire. A string with an `E` or `encoding` ivar is `Kind::Str`, any other is `Kind::Bytes` (implicitly `ASCII-8BIT`). `Kind::Regexp` carries the same tag.
 
-The declared encoding is exposed as a compact id (`ValueRef::encoding_id`) and its name (`ValueRef::encoding_name`), from a fixed table of Ruby's ~100 named encodings (`marshal_rs::encoding`). A name outside the table, such as a future Ruby encoding or one from a native extension, still round-trips byte-exact via `ENCODING_CUSTOM` and a side table holding the original name. The table only makes common names cheap; correctness does not depend on it. `Kind::Regexp` carries the same tag.
+- `ValueRef::encoding_id` / `encoding_name` give the declared encoding, from a table of Ruby's ~100 encodings (`marshal_rs::encoding`). A name outside the table (a newer Ruby, a native extension) uses `ENCODING_CUSTOM` with a side table, and round-trips just the same.
+- `dump` rebuilds the `E`/`encoding` ivar from that tag, writing each encoding name once and linking to it afterwards, as Ruby does.
+- Converting to a Rust string type is up to you (`encoding_rs`, ICU, ...). `as_str` succeeds only for a string declared UTF-8 or US-ASCII _whose bytes validate_, or a symbol whose name is valid UTF-8. A UTF-8-tagged string may be invalid (RPG Maker's compressed script data is). `as_bytes` works for every string.
 
-Converting bytes to a Rust string type is up to you (`encoding_rs`, ICU, ...). `ValueRef::as_str` succeeds for a string only if it is declared UTF-8 or US-ASCII _and_ its bytes validate; a symbol gives its name when that is valid UTF-8. A UTF-8-tagged string can still have invalid bytes (Ruby's `valid_encoding?` is `false` there too; RPG Maker's zlib-compressed script data is tagged this way). `ValueRef::as_bytes` works for every string and `bytes` value, whatever its encoding.
+**Symbols** have an encoding too (Ruby tags non-ASCII class, member and symbol names), kept and written back as it was, including no tag (Ruby 1.8, binary symbols). `encoding_id` / `encoding_name` answer as Ruby would (US-ASCII for an untagged ASCII name, ASCII-8BIT for any other untagged one), and `symbol_tag` gives what is stored. The same bytes under two encodings are two symbols. The builder tags names with [`default_symbol_encoding`](crate::encoding::default_symbol_encoding) (UTF-8 for non-ASCII UTF-8, none otherwise).
 
-Every declared encoding round-trips byte-for-byte on dump, not just UTF-8/ASCII, since nothing is re-encoded. The `E`/`encoding` ivar (or its absence, for `ASCII-8BIT`) is rebuilt from the stored id or name. Ruby writes each encoding name once per stream and links to it afterwards, and `dump` does the same.
+**Changing an encoding** never touches or checks the bytes, like Ruby's `force_encoding`:
 
-**Symbols** have an encoding too. `ValueRef::encoding_id`/`encoding_name` answer as Ruby would (US-ASCII for an untagged ASCII name, ASCII-8BIT for any other untagged one), and `ValueRef::symbol_tag` gives what is stored. The same bytes under two encodings are two symbols, as in Ruby. Class, module, member and ivar names are symbols too; the builder tags them with [`default_symbol_encoding`](crate::encoding::default_symbol_encoding) (UTF-8 for non-ASCII UTF-8, none otherwise). That is the only place bytes are checked to choose a tag, and it never rejects anything.
+- `set_encoding(id, encoding_id)` / `set_encoding_name(id, name)` re-tag a string, regexp or symbol. A string switches between `Kind::Bytes` and `Kind::Str` as it gains or loses an encoding.
+- `set_string_text(id, String)` replaces the text and tags it **UTF-8**; `set_str_content(id, bytes)` keeps the tag; `set_str_with_encoding(id, bytes, encoding_id)` sets both.
+- `push_symbol` picks the default tag; `push_symbol_with_encoding` / `push_symbol_with_encoding_name` choose one.
 
-**Changing an encoding** never touches the bytes - a tag is a claim about them, as in Ruby's `force_encoding`, and is not checked:
+## Ruby versions
 
-- `Arena::set_encoding(id, encoding_id)` / `set_encoding_name(id, name)` re-tag a string, regexp or symbol (a `Kind::Bytes` string becomes `Kind::Str` when given an encoding, and the other way round for ASCII-8BIT).
-- `Arena::set_string_text(id, String)` replaces the text and tags it **UTF-8**, since a Rust `String` is not in whatever encoding the old text had; `set_str_content(id, bytes)` replaces the bytes and keeps the tag; `set_str_with_encoding(id, bytes, encoding_id)` does both.
-- `push_symbol_with_encoding` / `push_symbol_with_encoding_name` build a tagged symbol; `push_symbol` picks the default tag.
+By default `marshal-rs` follows no particular Ruby: `load` reads, and `dump` writes back byte for byte (floats excepted, see below), what any of them wrote. A `RubyVersion` (`V1_8_1`, `V1_8_7`, `V1_9_2`, `V1_9_3`, `V2_7`, `V3_3`, `V3_4`, `V4_0`) asks for one Ruby's conventions:
 
-In the serde envelope a `symbol` carries `__encoding` only when its tag differs from the one its bytes would get anyway. A name (`__class`, `__extensions`, member and ivar names) is a plain string, or `{"__base64": ...}` when it is not UTF-8. A name whose tag differs from the default (which Ruby never writes, but reads) is an object: `{"__name": "Plain", "__encoding": "Shift_JIS"}` or `{"__base64": "...", "__encoding": "..."}`.
+```rust
+use marshal_rs::{Arena, RubyVersion, dump, load_as};
+
+// Ruby 1.8.7 strings have no encoding.
+let mut arena = Arena::builder_for(RubyVersion::V1_8_7);
+let text = arena.push_string("é".to_owned());
+let number = arena.push_f64(1.5);
+let root = arena.push_array(&[text, number]).ok_or("not a value of this arena")?;
+arena.set_root(root);
+let old = dump(&arena);
+assert_eq!(old, b"\x04\x08[\x07\"\x07\xc3\xa9f\x081.5");
+
+// The same data, as Ruby 4.0 writes it.
+let mut arena = load_as(&old, RubyVersion::V1_8_7)?;
+arena.convert_to(RubyVersion::V4_0, Some(b"UTF-8"))?;
+assert_eq!(dump(&arena), b"\x04\x08[\x07I\"\x07\xc3\xa9\x06:\x06ETf\x081.5");
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- **`load_as` / `load_many_as`** refuse what that Ruby refuses, as far as the bytes alone tell (`ReadError::Unsupported`): from 2.7, for example, an instance variable on a number or class reference, or an encoding on an array. They also accept what every Ruby loads and `load` doesn't: negative instance variable counts, `extend` on `nil`, `true` and `false`, and trailing bytes. Nothing that needs your classes is checked.
+- **`Arena::builder_for`** (and an arena from `load_as`) builds as that Ruby writes, and refuses what it can't load. For 1.8, names, symbols and `push_string` have no encoding; 1.9 binary symbols get their empty wrapper; only 3.3+ tags non-ASCII class and module paths and marks identity hashes. Methods given an encoding or text keep it as given.
+- **Floats.** `dump` writes float text as the arena's Ruby does: 17 digits (`%.17g`) up to 1.9.2, the shortest text after. Without a version it writes the shortest text, so the value is kept but the bytes may differ; use `load_as` for byte-exact output.
+- **Mantissa bytes** (the tail Ruby 1.9.2 and earlier add after float text) are kept, with the 17-digit text they come with. `push_f64` adds them for those versions where the value needs them. `Arena::set_mantissa_bytes` overrides: `None` (default) keeps each float's own, `Some(false)` writes none, `Some(true)` writes one for every float that needs it, in any Ruby. A float whose 17-digit text plus tail would not read back to its value keeps its own text.
+- **`Arena::convert_to`** rewrites an arena into what another Ruby writes: float text, encoding tags, regexp option bits, class and module tags, and markers the target never writes. Load Ruby 1.8 data with `load_as` first, and name its text encoding when going to 1.9 or later (nothing is transcoded). It returns a `ConvertError`, changing nothing, if the target can't load the data. It doesn't convert what depends on the class: the order of instance variables and hash keys, and the contents of `Time`, `Range`, `Set`, exceptions, `Rational`, `Date` and the like.
+
+Two differences from Ruby are deliberate: for 1.8 `_dump` values, whose links Ruby numbers in an order it can't read back, the crate writes the order Ruby reads; and `load_as` for 1.9 accepts the binary symbols 1.9 writes but can't read. All confirmed version differences and `load_as` rules are in [Ruby version differences](docs/ruby-versions.md).
 
 ## `serde`
 
-With the `serde` feature, `Arena` implements `Serialize`/`Deserialize` directly, with no intermediate DOM, for any serde format, not just JSON. `nil`, booleans and fixnums serialize as bare JSON primitives; everything else becomes an envelope object:
+With the `serde` feature, `Arena` implements `Serialize` / `Deserialize` directly, with no intermediate DOM, for any serde format. `nil`, booleans and fixnums are bare primitives; everything else is an envelope:
 
 ```json
 {
@@ -116,30 +144,35 @@ With the `serde` feature, `Arena` implements `Serialize`/`Deserialize` directly,
 }
 ```
 
-A `Hash`'s `__value` is a JSON array of `[key, value]` pairs, not an object, since Ruby hash keys aren't always strings. Keys may come in any order; an envelope whose `__type` is not first is buffered before it is read, which costs extra time and memory. See `src/ser.rs` for the full envelope reference. Object links and cycles are not preserved across a JSON round-trip: shared or self-referential structure becomes independent copies.
+See `src/ser.rs` for the full reference.
 
-To write binary payloads in the serializer's own byte type instead (a `Uint8Array` with `serde-wasm-bindgen`, a byte string in CBOR or `MessagePack`), serialize `marshal_rs::ser::Envelope { arena: &arena, binary: BinaryMode::Bytes }` instead of the arena itself; reading accepts both forms.
+**Structure**
 
-A `marshal_dump` / `_dump_data` wrapper is `{"__type": "user_marshal" | "data", "__class": "Foo", "__value": <the body's envelope>}`. Instance variables other than the encoding are listed in `__ivars` as `[name, value]` pairs, `extend`s in `__extensions`; unknown `__flags` are an error. Float text, class and module paths and class names are checked: a document that would dump to a stream Ruby can't read is rejected when it is read.
+- `__type` is one of `bignum`, `float`, `bytes`, `str`, `symbol`, `regexp`, `array`, `hash`, `struct`, `object`, `class`, `module`, `user_marshal`, `data`.
+- `__flags` holds any of `old_module`, `user_class`, `user_defined`, `identity` (a hash subclass that compares by identity).
+- `struct` and `object` have `__members`, an array of `[name, value]` pairs, instead of `__value`. A `hash` with a default value has `__default`.
+- A hash's `__value` is an array of `[key, value]` pairs, since keys aren't always strings.
+- A `marshal_dump` / `_dump_data` wrapper is `{"__type": "user_marshal" | "data", "__class": "Foo", "__value": <the body's envelope>}`.
+- Instance variables other than the encoding are `[name, value]` pairs in `__ivars`; `extend`s are in `__extensions`.
 
-A `Str`/`Regexp` with a non-default declared encoding carries an extra `__encoding` field naming it (e.g. `"Shift_JIS"`); a `Str`'s `__value` is plain text when its bytes happen to validate as UTF-8 (the common case, and far more readable), or a base64 string with `"__base64": true` otherwise (raw bytes under `BinaryMode::Bytes`). With the default `BinaryMode::Base64`, a `bytes` value's `__value` and a `regexp`'s source are base64 (standard alphabet, padded). Deserializing also accepts the older JSON byte arrays, and raw byte buffers from formats that have them. The encoding always round-trips byte-exact regardless of which shape was used.
+**Text and bytes**
 
-Nothing is validated or replaced. A `float`, `symbol`, `class` or `module` `__value` follows the `str` rule, and a non-UTF-8 name (`__class`, `__extensions`, `__encoding`, member and ivar names) is `{"__base64": "..."}`. Floats from Ruby before 1.9, with mantissa bytes after a NUL, therefore round-trip exactly. An envelope nested deeper than `marshal_rs::ser::MAX_NESTING` (256) is an error to read or write.
+- A `str`, `float`, `symbol`, `class` or `module` `__value` is plain text when its bytes are valid UTF-8, otherwise base64 with `"__base64": true` (raw bytes under `BinaryMode::Bytes`).
+- A `str` or `regexp` with a non-default encoding names it in `__encoding`. A `symbol` has `__encoding` only when its tag differs from the default for its bytes.
+- A name (`__class`, `__extensions`, `__encoding`, member and ivar names) is a string, or `{"__base64": ...}` when not UTF-8. A name with a non-default tag (which Ruby reads but never writes) is `{"__name": "Plain", "__encoding": "Shift_JIS"}` or `{"__base64": "...", "__encoding": "..."}`.
+- A float with mantissa bytes has an extra array: `{"__type": "float", "__value": "0.10000000000000001", "mantissa": [153, 154]}`. Floats from Ruby before 1.9, with mantissa bytes after a NUL, also round-trip exactly.
+- `bytes` values and `regexp` sources are base64 (standard alphabet, padded). To use the format's own byte type (`Uint8Array` in `serde-wasm-bindgen`, byte strings in CBOR or `MessagePack`), serialize `marshal_rs::ser::Envelope { arena: &arena, binary: BinaryMode::Bytes }`. Deserializing accepts both forms, and the older JSON byte arrays.
 
-## Upgrading from v3
+**Limits and errors**
 
-- Mutators and `push_*` that take ids now return `Option` (`set_root` returns `bool`) instead of panicking on a wrong kind or an out-of-range index/id: `set_array_*`, `set_hash_*`, `set_bytes_content`, `set_string_text`, `set_fixnum_value`, `take_*`, `push_array`, `push_hash`, `push_struct`, `push_object`.
-- JSON/serde envelope: binary payloads are base64 strings (was: byte arrays); non-UTF-8 names are `{"__base64": "..."}` (was: replaced with U+FFFD); a `struct`/`object` without `__class` is an error.
-- `load` rejects bytes after the value (`ReadError::TrailingData`); use `load_many` for a file of several streams.
-- `U` / `d` wrappers are no longer merged into their body: `class_name()` is the wrapper's, the body's own class is `body().class_name()`. In JSON they are `"__type": "user_marshal" | "data"` with the body under `__value`, and `"data"` / `"user_marshal"` are no longer `__flags`. `__ivars` is new.
-- `extensions()` returns modules in stream order (it used to return them reversed for a value with several).
-- `Arena::set_class`, `clear_class`, `add_flags`, `remove_flags` and `set_flags` are gone (see the checked methods above); `Node` is no longer public, `Arena::node` neither; `push_str_with_encoding`, `push_class`, `push_module` and `push_extension` return `Option`/`bool`; `Arena::builder()` is no longer `const`.
-- The loader rejects `C` on a value that is not a plain built-in, and `e` or ivars on `nil`/booleans/fixnums/symbols; both used to load and then dump to a stream Ruby rejects.
-- Inputs over `i32::MAX` bytes, and containers claiming more elements than the input has bytes left, are rejected with `ReadError::LengthOverflow`. A negative length or count is rejected with `ReadError::NegativeLength`.
-- `ValueRef::as_str` no longer succeeds for strings declared in a non-UTF-8, non-ASCII encoding.
-- A symbol's encoding is kept (it used to be dropped on load, and re-derived on dump from whether the bytes were UTF-8). `Token::Symbol` now also stands for a symbol wrapped in its encoding - there is no `Token::BeginIvar` before it - and `Reader::last_symbol_encoding` says which [`SymbolEncoding`] it declared.
-- `Arena::set_string_text` now tags the string UTF-8 (it used to keep the tag it had); `set_str_content` is the old behaviour.
-- `Reader` gained `remaining`, `last_symbol` and `next_symbol`; the C API gained `mrs_load_ex`, `mrs_load_many` and more (see `capi/README.md`).
+- Object links and cycles are not preserved: shared or self-referential structure becomes independent copies.
+- The envelope carries no Ruby version, nor what only some Rubies write (`extend` on `nil` or a boolean, the empty instance-variable wrappers of 1.8 and 1.9). Use `convert_to` after reading one to target a Ruby.
+- Errors: unknown `__flags` or `__` keys; `__class`, `__encoding`, `__default` or `old_module` on a type that can't have it; empty class or module paths; nesting deeper than `marshal_rs::ser::MAX_NESTING` (256), reading or writing; and writing a document that shared values would expand far beyond the arena's size.
+- Keys may come in any order, but an envelope whose `__type` is not first is buffered, costing time and memory.
+
+## API
+
+The Rust API is documented on [docs.rs](https://docs.rs/marshal-rs). The bindings have their own inventories: [C API](capi/README.md#api) and [WASM](wasm/README.md#api).
 
 ## Benchmarks
 

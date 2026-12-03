@@ -52,8 +52,11 @@ fn extensions_are_listed_per_value() {
 fn custom_encoding_of_names_only_unknown_encodings() {
     let mut arena = Arena::builder();
     let tagged = arena.push_str_with_encoding_name(b"x".to_vec(), b"Bogus");
+    let wrapped = arena.push_user_marshal(b"Wrap".to_vec(), tagged).unwrap();
     let known = arena.push_str_with_encoding_name(b"y".to_vec(), b"UTF-8");
     assert_eq!(arena.custom_encoding_of(tagged), Some(&b"Bogus"[..]));
+    assert_eq!(arena.custom_encoding_of(wrapped), Some(&b"Bogus"[..]));
+    assert_eq!(ValueRef::new(&arena, wrapped).encoding_name(), Some(&b"Bogus"[..]));
     assert_eq!(arena.custom_encoding_of(known), None);
 }
 

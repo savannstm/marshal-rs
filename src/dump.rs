@@ -3,14 +3,18 @@
 //! Traversal uses an explicit work stack: a hostile input can nest as deep as its length, so recursion would overflow.
 
 use crate::{
-    arena::{Arena, Flags, Kind, SymId, ValueId},
+    arena::{Arena, Flags, Kind, Node, SymId, ValueId},
     writer::Writer,
 };
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 /// Serializes `arena` back to Marshal bytes. Infallible: the builder rejects ids that are not nodes of the arena.
 #[must_use]
 pub fn dump(arena: &Arena<'_>) -> Vec<u8> {
+    let mut name_nodes = BTreeMap::new();
+    for &id in &arena.name_nodes {
+        name_nodes.entry(arena.blob(arena.node(id).a)).or_insert(id);
+    }
     let mut dumper = Dumper {
         writer: Writer::new(Vec::with_capacity(arena.nodes.len() * 8 + 64)),
         arena,
@@ -18,8 +22,10 @@ pub fn dump(arena: &Arena<'_>) -> Vec<u8> {
         obj_link: alloc::vec![u32::MAX; arena.nodes.len()],
         next_sym: 0,
         next_obj: 0,
-        fixed_symbol_links: [u32::MAX; 2],
-        encoding_names: Vec::new(),
+        fixed_syms: [b"E".as_slice(), b"encoding", b"Hash"].map(|name| arena.bare_symbol(name)),
+        fixed_symbol_links: [u32::MAX; 3],
+        encoding_names: BTreeMap::new(),
+        name_nodes,
         work: Vec::new(),
     };
     let _: Result<(), core::convert::Infallible> = dumper.writer.write_header();
@@ -34,10 +40,14 @@ struct Dumper<'r, 'a> {
     obj_link: Vec<u32>,
     next_sym: u32,
     next_obj: u32,
-    /// Table index of the `E` and `encoding` symbols once written; see [`Dumper::write_fixed_symbol`].
-    fixed_symbol_links: [u32; 2],
+    /// Arena `SymId` of bare `E`, `encoding` and `Hash` if the arena also uses them as symbols.
+    fixed_syms: [Option<SymId>; 3],
+    /// Table index of those symbols once written when absent from `fixed_syms`.
+    fixed_symbol_links: [u32; 3],
     /// The encoding names written so far and the object index of their string, so a repeat is a link.
-    encoding_names: Vec<(&'r [u8], u32)>,
+    encoding_names: BTreeMap<&'r [u8], u32>,
+    /// The first of the arena's `name_nodes` for each name.
+    name_nodes: BTreeMap<&'r [u8], ValueId>,
     work: Vec<Work>,
 }
 
@@ -94,12 +104,15 @@ impl<'r> Dumper<'r, '_> {
         // A symbol's encoding is written as a `TYPE_IVAR` wrapper, or bare when it has none.
         let encoding = arena.symbol_encoding(sym);
         let tagged = encoding != crate::encoding::ENCODING_ASCII_8BIT;
-        if tagged {
+        let wrapped = tagged || arena.symbol_wrapped(sym);
+        if wrapped {
             let _ = self.writer.write_ivar_wrap_tag();
         }
         let _ = self.writer.write_symbol_new(bytes);
+        if wrapped {
+            let _ = self.writer.write_len(u32::from(tagged));
+        }
         if tagged {
-            let _ = self.writer.write_len(1);
             self.write_encoding_ivar(encoding, arena.symbol_custom_encoding(sym));
         }
     }
@@ -118,6 +131,11 @@ impl<'r> Dumper<'r, '_> {
                 Kind::Nil | Kind::True | Kind::False | Kind::Fixnum | Kind::Symbol
             )
         {
+            // Only `load_as` reads an extended `nil`, `true` or `false`.
+            for module in self.arena.extensions_of(id) {
+                let _ = self.writer.write_extended_tag();
+                self.write_symbol_ref(module);
+            }
             self.write_scalar(node.kind, node.a);
             return;
         }
@@ -147,7 +165,8 @@ impl<'r> Dumper<'r, '_> {
             _ => None,
         }
         .filter(|&id| id != crate::encoding::ENCODING_ASCII_8BIT);
-        let needs_ivar_wrap = encoding_id.is_some() || !self.arena.extra_ivars_of(id).is_empty();
+        let needs_ivar_wrap =
+            encoding_id.is_some() || node.bits & Node::EMPTY_IVARS != 0 || !self.arena.extra_ivars_of(id).is_empty();
         if needs_ivar_wrap {
             let _ = self.writer.write_ivar_wrap_tag();
         }
@@ -182,6 +201,10 @@ impl<'r> Dumper<'r, '_> {
         if node.flags.contains(Flags::USER_CLASS) {
             let _ = self.writer.write_uclass_tag();
             self.write_symbol_ref(node.class);
+            if node.bits & Node::IDENTITY_SUBCLASS != 0 {
+                let _ = self.writer.write_uclass_tag();
+                self.write_fixed_symbol(2, b"Hash");
+            }
             class_written = true;
         } else if node.flags.contains(Flags::USER_DEFINED) {
             self.write_class_name_tag(crate::wire::Tag::UserDef, node.class);
@@ -221,7 +244,12 @@ impl<'r> Dumper<'r, '_> {
             }
 
             Kind::Float => {
-                let _ = self.writer.write_float(self.arena.blob(node.a));
+                let (mut text, tail) = self.arena.float_dump(id);
+                if let Some(tail) = tail {
+                    text.push(0);
+                    text.extend_from_slice(&tail);
+                }
+                let _ = self.writer.write_float(&text);
             }
 
             // Same wire shape as `Bytes`; only the outer ivar wrap and trailing pair differ.
@@ -360,15 +388,15 @@ impl<'r> Dumper<'r, '_> {
                 } else {
                     crate::encoding::encoding_name(id).unwrap_or(b"")
                 };
-                if let Some(&(_, index)) = self.encoding_names.iter().find(|&&(known, _)| known == name) {
+                if let Some(&index) = self.encoding_names.get(name) {
                     let _ = self.writer.write_object_link(index);
                 } else {
-                    self.encoding_names.push((name, self.next_obj));
+                    self.encoding_names.insert(name, self.next_obj);
                     // A stream that links to this name string as an object (nothing Ruby writes does) gets the link back.
-                    if let Some(node) = self
-                        .arena
-                        .name_node(name)
-                        .filter(|&node| self.obj_link[node as usize] == u32::MAX)
+                    if let Some(&node) = self
+                        .name_nodes
+                        .get(name)
+                        .filter(|&&node| self.obj_link[node as usize] == u32::MAX)
                     {
                         self.obj_link[node as usize] = self.next_obj;
                     }
@@ -379,9 +407,13 @@ impl<'r> Dumper<'r, '_> {
         }
     }
 
-    /// Writes a fixed ASCII symbol (`E`, `encoding`) that has no `SymId` in the arena; it is synthesized
-    /// here, not read from the source. The first use writes it fresh, later ones link to it via a small local cache.
+    /// Writes a fixed ASCII symbol (`E`, `encoding`), sharing the arena's own `SymId` when present so both uses
+    /// deduplicate to one symbol-table slot, or falling back to a small local cache otherwise.
     fn write_fixed_symbol(&mut self, slot: usize, name: &[u8]) {
+        if let Some(sym) = self.fixed_syms[slot] {
+            self.write_symbol_ref(sym);
+            return;
+        }
         if self.fixed_symbol_links[slot] == u32::MAX {
             self.fixed_symbol_links[slot] = self.next_sym;
             self.next_sym += 1;

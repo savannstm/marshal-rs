@@ -1,9 +1,10 @@
 //! Bignum <-> decimal-string conversion over plain byte arrays.
 
 use alloc::{string::String, vec::Vec};
+use core::fmt::Write;
 
-/// Largest magnitude, in bytes, converted to decimal. The conversion is quadratic (64 KiB takes
-/// about half a minute), so the limit keeps hostile input from stalling callers. 4096 bytes takes ~100 ms.
+/// Largest magnitude, in bytes, converted to decimal. The conversion is quadratic, so the limit keeps hostile input
+/// from stalling callers. 4096 bytes takes about 2 ms.
 pub const MAX_CONVERTIBLE_BYTES: usize = 4096;
 
 /// Most digits [`decimal_to_le_bytes`] accepts, not counting the sign. A [`MAX_CONVERTIBLE_BYTES`] magnitude has
@@ -15,34 +16,43 @@ pub const MAX_CONVERTIBLE_DIGITS: usize = 10_000;
 #[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub fn le_bytes_to_decimal(negative: bool, magnitude_le: &[u8]) -> String {
-    // Trim trailing (most-significant) zero bytes.
-    let mut end = magnitude_le.len();
-    while end > 0 && magnitude_le[end - 1] == 0 {
-        end -= 1;
-    }
-    if end == 0 {
+    let magnitude = normalize_magnitude(magnitude_le);
+    if magnitude.is_empty() {
         return String::from("0");
     }
 
-    let mut digits = magnitude_le[..end].to_vec();
-    let mut decimal = Vec::<u8>::new();
+    // Base 10^9 over little-endian u32 limbs: each pass divides by 10^9, and its remainder is nine digits.
+    let mut limbs: Vec<u32> = magnitude
+        .chunks(4)
+        .map(|chunk| chunk.iter().rev().fold(0, |limb, &byte| limb << 8 | u32::from(byte)))
+        .collect();
+    // `limbs[top..]` is zero: each pass only walks the limbs that can still be nonzero.
+    let mut top = limbs.len();
+    let mut groups = Vec::<u32>::new();
 
-    while !digits.iter().all(|&b| b == 0) {
-        let mut remainder: u32 = 0;
-        for byte in digits.iter_mut().rev() {
-            let acc = (remainder << 8) | u32::from(*byte);
-            *byte = (acc / 10) as u8;
-            remainder = acc % 10;
+    while top > 0 {
+        let mut remainder: u64 = 0;
+        for limb in limbs[..top].iter_mut().rev() {
+            let acc = remainder << 32 | u64::from(*limb);
+            *limb = (acc / 1_000_000_000) as u32;
+            remainder = acc % 1_000_000_000;
         }
-        decimal.push(b'0' + remainder as u8);
+        groups.push(remainder as u32);
+        while top > 0 && limbs[top - 1] == 0 {
+            top -= 1;
+        }
     }
 
-    let mut out = String::with_capacity(decimal.len() + 1);
+    let mut out = String::with_capacity(groups.len() * 9 + 1);
     if negative {
         out.push('-');
     }
-    for &d in decimal.iter().rev() {
-        out.push(d as char);
+    let mut most_first = groups.iter().rev();
+    if let Some(first) = most_first.next() {
+        let _ = write!(out, "{first}");
+    }
+    for group in most_first {
+        let _ = write!(out, "{group:09}");
     }
     out
 }

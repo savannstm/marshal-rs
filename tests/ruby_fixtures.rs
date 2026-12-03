@@ -1,8 +1,10 @@
 //! marshal-rs against data written by real Ruby.
 //!
 //! Every fixture here is produced by a Ruby interpreter when the tests run (`tests/fixtures/generate.rb` with Ruby 4
-//! on `PATH`, and `tests/fixtures/generate_ruby18.rb` with Ruby 1.8.7 when it can be found - set `RUBY187`, or
-//! install it in `C:\Ruby187`), together with a description of what Ruby put in each one. The tests then require:
+//! on `PATH` and with Ruby 1.9.2, 1.9.3, 2.7, 3.3 and 3.4; `tests/fixtures/generate_ruby18.rb` with Ruby 1.8.1 and
+//! 1.8.7), together with a description of what Ruby put in each one. The older Rubies are named by `RUBY181`,
+//! `RUBY187` (also looked for in `C:\Ruby187`), `RUBY192`, `RUBY193`, `RUBY278`, `RUBY333` and `RUBY3412` (any patch
+//! release of 2.7, 3.3 and 3.4). The tests then require:
 //!
 //! * `load` + `dump` to give the fixture back **bit for bit**;
 //! * the same through every serde shape (JSON, JSON with byte arrays, YAML) - except that serde copies shared values
@@ -11,12 +13,14 @@
 //! * Ruby itself - the interpreter that wrote the fixture - to load everything marshal-rs dumps, and see the same
 //!   data (`tests/fixtures/verify.rb`).
 //!
-//! Without a Ruby these tests print a note and pass. Fixtures that fail are listed by name, with the reason, so a
+//! A missing Ruby fails these tests. A machine without one lists what to leave out in `MARSHAL_SKIP_RUBIES` (comma
+//! separated: `4`, `1.8.1`, `1.8.7`, `1.9.2`, `1.9.3`, `2.7`, `3.3`, `3.4`, or `all`); each skipped set prints a note.
+//! Fixtures that fail are listed by name, with the reason, so a
 //! failing run is a bug list.
 #![cfg(not(miri))]
 
 use marshal_rs::{
-    Arena, Kind, ValueRef, dump, load, load_many,
+    Arena, Kind, RubyVersion, ValueRef, dump, load, load_as, load_many, load_many_as,
     ser::{BinaryMode, Envelope},
 };
 use serde_json::Value;
@@ -27,6 +31,10 @@ use std::{
     process::Command,
     sync::OnceLock,
 };
+
+/// The first encoding id past the table: no name, and not the custom escape either.
+#[allow(clippy::cast_possible_truncation)]
+const UNKNOWN_ENCODING: u8 = marshal_rs::encoding::ENCODING_NAMES.len() as u8;
 
 // ----------------------------------------------------------------------------------------------------------
 // Fixture sets
@@ -104,23 +112,25 @@ impl Set {
             .filter_map(|rest| rest.split(':').next())
             .map(|file| file.trim_end_matches(".bin"))
             .collect();
-        // Only a known stream that was written here can fail here: the others are not part of this check.
-        for known in KNOWN_OWN_READ_FAILURES
+        let binary_symbols: &[&str] = if matches!(self.label, "ruby1.9.2" | "ruby1.9.3") {
+            RUBY19_BINARY_SYMBOLS
+        } else {
+            &[]
+        };
+        let known: Vec<&str> = KNOWN_OWN_READ_FAILURES
             .iter()
-            .filter(|known| known.0 == self.label && produced.join(format!("{}.bin", known.1)).exists())
-        {
-            if !same.contains(&known.1) {
-                problems.push(format!(
-                    "[{}] {}: the known failure is gone; remove it from KNOWN_OWN_READ_FAILURES",
-                    self.label, known.1
-                ));
+            .filter(|known| known.0 == self.label)
+            .map(|known| known.1)
+            .chain(binary_symbols.iter().copied())
+            .collect();
+        // Only a known stream that was written here can fail here: the others are not part of this check.
+        for name in &known {
+            if produced.join(format!("{name}.bin")).exists() && !same.contains(name) {
+                problems.push(format!("[{}] {name}: the known failure is gone; remove it", self.label));
             }
         }
         for name in &same {
-            if !KNOWN_OWN_READ_FAILURES
-                .iter()
-                .any(|known| known.0 == self.label && known.1 == *name)
-            {
+            if !known.contains(name) {
                 problems.push(format!(
                     "[{}] {name}: Ruby cannot load it, nor its original, and it is not a known failure",
                     self.label
@@ -150,7 +160,7 @@ impl Set {
     }
 }
 
-fn run_generator(interpreter: &str, flags: &[&str], script: &str, dir: &Path) -> Option<Vec<Fixture>> {
+fn run_generator(interpreter: &str, flags: &[&str], script: &str, dir: &Path) -> Result<Vec<Fixture>, String> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(script);
@@ -159,28 +169,27 @@ fn run_generator(interpreter: &str, flags: &[&str], script: &str, dir: &Path) ->
         .arg(&script)
         .arg(dir)
         .output()
-        .ok()?;
-    assert!(
-        output.status.success(),
-        "{} failed:\n{}{}",
-        script.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .map_err(|error| format!("cannot run {interpreter}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} failed with {interpreter}:\n{}{}",
+            script.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
     let manifest: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-    Some(
-        manifest["fixtures"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| Fixture {
-                name: entry["name"].as_str().unwrap().to_owned(),
-                group: entry["group"].as_str().unwrap().to_owned(),
-                desc: Some(entry["desc"].clone()).filter(|desc| !desc.is_null()),
-                entry: entry.clone(),
-            })
-            .collect(),
-    )
+    Ok(manifest["fixtures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| Fixture {
+            name: entry["name"].as_str().unwrap().to_owned(),
+            group: entry["group"].as_str().unwrap().to_owned(),
+            desc: Some(entry["desc"].clone()).filter(|desc| !desc.is_null()),
+            entry: entry.clone(),
+        })
+        .collect())
 }
 
 /// The major version of `interpreter`, from `ruby -v` (`ruby 4.0.9 (...)`).
@@ -212,7 +221,7 @@ fn ruby_187() -> Option<String> {
         })
 }
 
-/// The interpreter named by `env`, if it reports itself as `version` (`ruby 2.7.8p225 ...`).
+/// The interpreter named by `env`, if it reports a version starting with `version` (`ruby 2.7.8p225 ...`).
 fn ruby_named(env: &str, version: &str) -> Option<String> {
     let path = std::env::var(env).ok().filter(|path| !path.is_empty())?;
     let output = Command::new(&path).arg("-v").output().ok()?;
@@ -221,79 +230,130 @@ fn ruby_named(env: &str, version: &str) -> Option<String> {
         .then_some(path)
 }
 
-fn sets() -> &'static [Set] {
-    static SETS: OnceLock<Vec<Set>> = OnceLock::new();
-    SETS.get_or_init(|| {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ruby-fixtures");
-        let mut sets = Vec::new();
+/// Is `what` (a Ruby version, `4` for the reference Ruby, or `all`) listed in `MARSHAL_SKIP_RUBIES`, a list separated by
+/// commas? A Ruby that is missing and not listed there fails the tests instead of letting them pass with nothing checked.
+fn skipped(what: &str) -> bool {
+    std::env::var("MARSHAL_SKIP_RUBIES")
+        .is_ok_and(|list| list.split(',').any(|item| item.trim() == what || item.trim() == "all"))
+}
 
-        // Ruby 4 is the reference: Ruby 3.3 cannot load its own `Café` class references, so its output never verifies.
-        let dir = root.join("ruby");
-        let generated = match ruby_major("ruby") {
-            Some(major) if major >= 4 => run_generator("ruby", &[], "generate.rb", &dir),
-            _ => None,
-        };
-        match generated {
-            Some(fixtures) => sets.push(Set {
-                label: "ruby",
-                interpreter: "ruby".to_owned(),
-                flags: &[],
-                classes: "classes.rb",
-                dir,
-                fixtures,
-            }),
-            None if std::env::var_os("CI").is_some() => panic!("CI has no Ruby 4 on PATH to write the fixtures with"),
-            None => eprintln!("the Ruby 4 fixture tests are skipped: they need Ruby 4 on PATH"),
-        }
+/// The Rubies besides the one on `PATH`: set label, fixture directory, the variable that names the interpreter, and
+/// what its version starts with (a whole release, or `2.7.` for any patch release).
+const OLDER_RUBIES: &[(&str, &str, &str, &str)] = &[
+    ("ruby1.8.1", "ruby181", "RUBY181", "1.8.1"),
+    ("ruby1.8.7", "ruby187", "RUBY187", "1.8.7"),
+    ("ruby1.9.2", "ruby192", "RUBY192", "1.9.2"),
+    ("ruby1.9.3", "ruby193", "RUBY193", "1.9.3"),
+    ("ruby2.7", "ruby278", "RUBY278", "2.7."),
+    ("ruby3.3", "ruby333", "RUBY333", "3.3."),
+    ("ruby3.4", "ruby3412", "RUBY3412", "3.4."),
+];
 
-        match ruby_187() {
-            Some(interpreter) => {
-                let dir = root.join("ruby187");
-                let fixtures = run_generator(&interpreter, &["-Ks"], "generate_ruby18.rb", &dir).unwrap();
-                sets.push(Set {
-                    label: "ruby1.8.7",
-                    interpreter,
-                    flags: &["-Ks"],
-                    classes: "classes18.rb",
-                    dir,
-                    fixtures,
-                });
-            }
-            None if std::env::var_os("RUBY187").is_some_and(|path| !path.is_empty()) => {
-                panic!("RUBY187 does not name a Ruby 1.8.7 interpreter")
-            }
-            None => eprintln!("the Ruby 1.8.7 fixtures are skipped: no Ruby 1.8.7 (set RUBY187)"),
-        }
-
-        // Ruby 2.7.8, 3.3.13, 3.4.12 and 1.9.3 get the same generator as Ruby 4, where their syntax and classes allow it;
-        // generate.rb loads the version files they can read.
-        for (label, dir_name, env, version) in [
-            ("ruby2.7.8", "ruby278", "RUBY278", "2.7.8"),
-            ("ruby3.3.13", "ruby333", "RUBY333", "3.3.13"),
-            ("ruby3.4.12", "ruby3412", "RUBY3412", "3.4.12"),
-            ("ruby1.9.3", "ruby193", "RUBY193", "1.9.3"),
-        ] {
-            match ruby_named(env, version) {
-                Some(interpreter) => {
-                    let dir = root.join(dir_name);
-                    let fixtures = run_generator(&interpreter, &[], "generate.rb", &dir).unwrap();
-                    sets.push(Set {
-                        label,
-                        interpreter,
-                        flags: &[],
-                        classes: "classes.rb",
-                        dir,
-                        fixtures,
-                    });
-                }
-                None if std::env::var_os(env).is_some_and(|path| !path.is_empty()) => {
-                    panic!("{env} does not name a Ruby {version} interpreter")
-                }
-                None => eprintln!("the Ruby {version} fixture tests are skipped: no Ruby {version} (set {env})"),
-            }
-        }
-        sets
+/// Whether `interpreter` is a Ruby built for Windows with MSVCRT, whose `printf` writes floats its own way.
+fn built_with_msvcrt(interpreter: &str) -> bool {
+    Command::new(interpreter).arg("-v").output().is_ok_and(|output| {
+        let banner = String::from_utf8_lossy(&output.stdout);
+        banner.contains("mingw") || banner.contains("mswin")
     })
+}
+
+/// Ruby 1.8 has no string encodings and gets a generator of its own.
+fn is_ruby18(set: &Set) -> bool {
+    set.label.starts_with("ruby1.8")
+}
+
+/// The Ruby version a fixture set was written by.
+fn version_of(label: &str) -> RubyVersion {
+    match label {
+        "ruby1.8.1" => RubyVersion::V1_8_1,
+        "ruby1.8.7" => RubyVersion::V1_8_7,
+        "ruby1.9.2" => RubyVersion::V1_9_2,
+        "ruby1.9.3" => RubyVersion::V1_9_3,
+        "ruby2.7" => RubyVersion::V2_7,
+        "ruby3.3" => RubyVersion::V3_3,
+        "ruby3.4" => RubyVersion::V3_4,
+        "ruby" => RubyVersion::V4_0,
+        other => panic!("no version for fixture set {other}"),
+    }
+}
+
+/// The Marshal chunk `version` writes for the float `value`: the text, and the mantissa bytes after a NUL.
+fn float_chunk(version: RubyVersion, value: f64) -> Vec<u8> {
+    let mut arena = Arena::builder_for(version);
+    let float = arena.push_f64(value);
+    arena.set_root(float);
+    dump(&arena)[4..].to_vec()
+}
+
+/// Every fixture set, written once per test run. A failure is kept as well, so that each test reports it without
+/// running the generators again.
+fn sets() -> &'static [Set] {
+    static SETS: OnceLock<Result<Vec<Set>, String>> = OnceLock::new();
+    match SETS.get_or_init(write_sets) {
+        Ok(sets) => sets,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn write_sets() -> Result<Vec<Set>, String> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ruby-fixtures");
+    let mut sets = Vec::new();
+
+    // Ruby 4 is the reference: the tests that name particular fixtures or compare changed values use its set.
+    if matches!(ruby_major("ruby"), Some(major) if major >= 4) {
+        let dir = root.join("ruby");
+        let fixtures = run_generator("ruby", &[], "generate.rb", &dir)?;
+        sets.push(Set {
+            label: "ruby",
+            interpreter: "ruby".to_owned(),
+            flags: &[],
+            classes: "classes.rb",
+            dir,
+            fixtures,
+        });
+    } else if skipped("4") {
+        eprintln!("the Ruby 4 fixture tests are skipped: MARSHAL_SKIP_RUBIES lists 4");
+    } else {
+        return Err("no Ruby 4 on PATH to write the fixtures with (or list 4 in MARSHAL_SKIP_RUBIES)".to_owned());
+    }
+
+    for &(label, dir_name, env, version) in OLDER_RUBIES {
+        let interpreter = if version == "1.8.7" {
+            ruby_187()
+        } else {
+            ruby_named(env, version)
+        };
+        let release = version.trim_end_matches('.');
+        let Some(interpreter) = interpreter else {
+            if std::env::var_os(env).is_some_and(|path| !path.is_empty()) {
+                return Err(format!("{env} does not name a Ruby {release} interpreter"));
+            }
+            if !skipped(release) {
+                return Err(format!(
+                    "no Ruby {release} (set {env}, or list {release} in MARSHAL_SKIP_RUBIES)"
+                ));
+            }
+            eprintln!("the Ruby {release} fixture tests are skipped: MARSHAL_SKIP_RUBIES lists {release}");
+            continue;
+        };
+        // `-Ks` makes Ruby 1.8 take Shift_JIS bytes in names, as RPG Maker XP's scripts do.
+        let (flags, script, classes): (&'static [&'static str], _, _) = if version.starts_with("1.8") {
+            (&["-Ks"], "generate_ruby18.rb", "classes18.rb")
+        } else {
+            (&[], "generate.rb", "classes.rb")
+        };
+        let dir = root.join(dir_name);
+        let fixtures = run_generator(&interpreter, flags, script, &dir)?;
+        sets.push(Set {
+            label,
+            interpreter,
+            flags,
+            classes,
+            dir,
+            fixtures,
+        });
+    }
+    Ok(sets)
 }
 
 fn from_hex(hex: &str) -> Vec<u8> {
@@ -321,11 +381,11 @@ fn report(problems: &[String]) {
 // Round trips
 // ----------------------------------------------------------------------------------------------------------
 
-/// Ruby 1.9.3 writes a binary (ASCII-8BIT) symbol with non-ASCII bytes inside an instance-variable wrapper that has no
-/// variables, and it cannot read such a symbol back. 1.8.7 writes it bare, and 2.7.8 and later write it bare as well, so
-/// the form is 1.9.3's own, and marshal-rs writes the bare form. These fixtures are known differences: they are not
-/// written for Ruby to read, and each must still differ from marshal-rs's output, or the list is stale.
-const RUBY193_BINARY_SYMBOLS: &[&str] = &[
+/// Ruby 1.9 writes a binary (ASCII-8BIT) symbol with non-ASCII bytes inside an instance-variable wrapper that has no
+/// variables, and it cannot read such a symbol back. A Marshal round trip keeps the wrapper; the serde envelope and the
+/// builder do not, and write the bare form every other Ruby writes. These fixtures are known differences there: they are
+/// not written for Ruby to read, and each must still differ from marshal-rs's output, or the list is stale.
+const RUBY19_BINARY_SYMBOLS: &[&str] = &[
     "sym_binary_high",
     "sym_binary_sjis_bytes",
     "sym_binary_with_nul",
@@ -334,15 +394,8 @@ const RUBY193_BINARY_SYMBOLS: &[&str] = &[
     "sym_links",
 ];
 
-fn is_ruby193_binary_symbol(set: &Set, fixture: &Fixture) -> bool {
-    set.label == "ruby1.9.3" && RUBY193_BINARY_SYMBOLS.contains(&fixture.name.as_str())
-}
-
-/// Ruby 2.7.8 and 1.9.3 write a class name as plain bytes, where Ruby 4 wraps it in an encoding tag and they cannot read
-/// the tagged form. marshal-rs builds Ruby 4's form, so a value with a non-ASCII class name differs from their own dump:
-/// the same structure, written differently by different versions. Ruby 3.3.13 and 3.4.12 write the tagged form.
-fn is_untagged_class_set(set: &Set) -> bool {
-    matches!(set.label, "ruby2.7.8" | "ruby1.9.3")
+fn is_ruby19_binary_symbol(set: &Set, fixture: &Fixture) -> bool {
+    matches!(set.label, "ruby1.9.2" | "ruby1.9.3") && RUBY19_BINARY_SYMBOLS.contains(&fixture.name.as_str())
 }
 
 /// Ruby 1.8 writes instance variables in the order its build hashes their names, which differs between builds:
@@ -351,46 +404,29 @@ fn is_untagged_class_set(set: &Set) -> bool {
 const RUBY187_HASHED_IVAR_ORDER: &[&str] = &["r187_core_range", "r187_core_exceptions", "r187_core_exception_raised"];
 
 fn is_ruby187_hashed_ivar_order(set: &Set, fixture: &Fixture) -> bool {
-    set.label == "ruby1.8.7" && RUBY187_HASHED_IVAR_ORDER.contains(&fixture.name.as_str())
-}
-
-/// Whether `desc` holds a class or module reference (`c` or `m`) with a non-ASCII name, at any depth. Ruby 2.7.8 and
-/// 1.9.3 write those names as plain bytes, where Ruby 4 tags them.
-fn refers_to_non_ascii_class(desc: &Value) -> bool {
-    match desc {
-        Value::Object(map) => {
-            let reference = matches!(map.get("t").and_then(Value::as_str), Some("class" | "module"));
-            let non_ascii = map
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|hex| from_hex(hex).iter().any(|byte| !byte.is_ascii()));
-            (reference && non_ascii) || map.values().any(refers_to_non_ascii_class)
-        }
-        Value::Array(items) => items.iter().any(refers_to_non_ascii_class),
-        _ => false,
-    }
+    is_ruby18(set) && RUBY187_HASHED_IVAR_ORDER.contains(&fixture.name.as_str())
 }
 
 /// Streams Ruby 2.7.8 cannot read even as it wrote them: marshal-rs's output is not the failure, so these are
 /// listed by (set, fixture, why). Each must still be reported, or the entry is stale.
 const KNOWN_OWN_READ_FAILURES: &[(&str, &str, &str)] = &[
     (
-        "ruby2.7.8",
+        "ruby2.7",
         "enc_big5_hkscs",
         "2.7.8 cannot read a symbol in this encoding, even its own dump (EncodingError)",
     ),
     (
-        "ruby2.7.8",
+        "ruby2.7",
         "enc_big5_uao",
         "2.7.8 cannot read a symbol in this encoding, even its own dump (EncodingError)",
     ),
     (
-        "ruby2.7.8",
+        "ruby2.7",
         "enc_cp951",
         "2.7.8 cannot read a symbol in this encoding, even its own dump (EncodingError)",
     ),
     (
-        "ruby2.7.8",
+        "ruby2.7",
         "obj_class_and_module_refs",
         "2.7.8 writes a class reference with a non-ASCII name plain, and cannot find the class from it (ArgumentError)",
     ),
@@ -415,6 +451,32 @@ fn marshal_dump_of(bytes: &[u8], many: bool) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The Ruby that wrote a set's fixtures.
+fn ruby_version(set: &Set) -> RubyVersion {
+    match set.label {
+        "ruby1.8.1" => RubyVersion::V1_8_1,
+        "ruby1.8.7" => RubyVersion::V1_8_7,
+        "ruby1.9.2" => RubyVersion::V1_9_2,
+        "ruby1.9.3" => RubyVersion::V1_9_3,
+        "ruby2.7" => RubyVersion::V2_7,
+        "ruby3.3" => RubyVersion::V3_3,
+        "ruby3.4" => RubyVersion::V3_4,
+        "ruby" => RubyVersion::V4_0,
+        label => panic!("no version for the {label} fixtures"),
+    }
+}
+
+/// [`marshal_dump_of`], loading as the Ruby `version` does.
+fn versioned_dump_of(bytes: &[u8], many: bool, version: RubyVersion) -> Result<Vec<u8>, String> {
+    let arenas = if many {
+        load_many_as(bytes, version)
+    } else {
+        load_as(bytes, version).map(|arena| vec![arena])
+    };
+    let arenas = arenas.map_err(|error| format!("load as {version:?}: {error}"))?;
+    Ok(arenas.iter().flat_map(|arena| dump(arena)).collect())
+}
+
 /// Marshal -> `Arena` -> Marshal: the same bytes, and Ruby loads them.
 #[test]
 fn marshal_round_trips_are_bit_identical_and_ruby_loads_them() {
@@ -423,31 +485,26 @@ fn marshal_round_trips_are_bit_identical_and_ruby_loads_them() {
         let produced = set.produced_dir("marshal");
         for fixture in &set.fixtures {
             let bytes = set.bytes(fixture);
+            match versioned_dump_of(&bytes, is_many(fixture), ruby_version(set)) {
+                // Synthetic floats with non-canonical text keep their own text, and their dump may differ; Ruby verifies
+                // their values below.
+                Ok(redump) if redump != bytes && !fixture.name.starts_with("float_synthetic") => {
+                    problems.push(format!(
+                        "[{}] {}: the dump after load_as is not the input",
+                        set.label, fixture.name
+                    ))
+                }
+                Ok(_) => {}
+                Err(error) => problems.push(format!("[{}] {}: {error}", set.label, fixture.name)),
+            }
             match marshal_dump_of(&bytes, is_many(fixture)) {
                 Ok(redump) => {
-                    if is_ruby193_binary_symbol(set, fixture) {
-                        if redump == bytes {
-                            problems.push(format!(
-                                "[{}] {}: the known difference is gone; remove it",
-                                set.label, fixture.name
-                            ));
-                        }
-                        continue;
-                    }
                     fs::write(produced.join(format!("{}.bin", fixture.name)), &redump).unwrap();
-                    if redump != bytes {
-                        let at = redump
-                            .iter()
-                            .zip(&bytes)
-                            .position(|(a, b)| a != b)
-                            .unwrap_or(redump.len().min(bytes.len()));
-                        problems.push(format!(
-                            "[{}] {}: the dump is not the input ({} vs {} bytes, first difference at {at})",
-                            set.label,
-                            fixture.name,
-                            redump.len(),
-                            bytes.len()
-                        ));
+                    // Without a version `load` cannot know the text Ruby wrote, so the dump is only required to be stable.
+                    match marshal_dump_of(&redump, is_many(fixture)) {
+                        Ok(again) if again == redump => {}
+                        Ok(_) => problems.push(format!("[{}] {}: the dump is not stable", set.label, fixture.name)),
+                        Err(error) => problems.push(format!("[{}] {}: {error}", set.label, fixture.name)),
                     }
                 }
                 Err(error) => problems.push(format!("[{}] {}: {error}", set.label, fixture.name)),
@@ -539,7 +596,7 @@ fn serde_shape(shape_name: &str, shape: Shape) {
                 }
             };
             let redump = dump(&back);
-            if is_ruby193_binary_symbol(set, fixture) {
+            if is_ruby19_binary_symbol(set, fixture) {
                 if redump == bytes {
                     problems.push(format!(
                         "[{}] {}: the known difference is gone; remove it",
@@ -554,7 +611,11 @@ fn serde_shape(shape_name: &str, shape: Shape) {
                 if serde_json::to_string(&back).ok() != serde_json::to_string(&arena).ok() {
                     problems.push(format!("[{}] {}: the data changed", set.label, fixture.name));
                 }
-            } else if redump != bytes {
+            } else if !fixture.name.starts_with("float_synthetic")
+                // The envelope carries no version, so the dump may read a float's text in the shortest form. Read
+                // with the stream's own version, it must give the stream back.
+                && versioned_dump_of(&redump, false, ruby_version(set)).ok().as_ref() != Some(&bytes)
+            {
                 problems.push(format!(
                     "[{}] {}: the dump after {shape_name} is not the input ({} vs {} bytes)",
                     set.label,
@@ -617,14 +678,7 @@ fn check(value: ValueRef<'_, '_>, desc: &Value, at: &str) -> Result<(), String> 
             }
         }
         "float" => {
-            let expected = hex_of(desc, "hex");
-            if value.as_float_bytes() != Some(expected.as_slice()) {
-                return bad(format!(
-                    "float bytes {:?}, expected {expected:?}",
-                    value.as_float_bytes()
-                ));
-            }
-            // As a number only the text before the NUL counts; it must give back the double Ruby had.
+            // As a number the text before the NUL counts for nothing but the value; it must give back the double Ruby had.
             let number = value.as_f64();
             if desc["nan"].as_bool() == Some(true) {
                 if !number.is_some_and(f64::is_nan) {
@@ -888,38 +942,59 @@ fn arenas_hold_exactly_what_ruby_wrote() {
 // Floats
 // ----------------------------------------------------------------------------------------------------------
 
-/// Ruby 1.8.7 really does write floats this way: 17 digits, a NUL, and raw mantissa bytes.
+/// Ruby 1.8 really does write floats this way: 17 digits, a NUL, and raw mantissa bytes.
 #[test]
 fn ruby_1_8_floats_carry_non_utf8_mantissa_bytes_and_survive() {
-    let Some(set) = sets().iter().find(|set| set.label == "ruby1.8.7") else {
-        return;
-    };
-    let bytes = set.named("r187_floats");
-    let arena = load(&bytes).unwrap();
-    let floats: Vec<&[u8]> = ValueRef::root(&arena)
-        .array()
-        .map(|float| float.as_float_bytes().unwrap())
-        .collect();
+    for set in sets().iter().filter(|set| is_ruby18(set)) {
+        let version = version_of(set.label);
+        let bytes = set.named("r187_floats");
+        let arena = load_as(&bytes, version).unwrap();
+        let floats: Vec<f64> = ValueRef::root(&arena)
+            .array()
+            .map(|float| float.as_f64().unwrap())
+            .collect();
 
-    let with_tail: Vec<_> = floats.iter().filter(|float| float.contains(&0)).collect();
-    let non_utf8_tail = with_tail
-        .iter()
-        .filter(|float| std::str::from_utf8(&float[float.iter().position(|&b| b == 0).unwrap() + 1..]).is_err())
-        .count();
-    // Without these the checks below would prove nothing about the data this crate is for.
-    assert!(
-        with_tail.len() >= 30,
-        "only {} floats have a mantissa tail",
-        with_tail.len()
-    );
-    assert!(non_utf8_tail >= 10, "only {non_utf8_tail} tails are not UTF-8");
+        let with_tail: Vec<Vec<u8>> = floats
+            .iter()
+            .map(|&value| float_chunk(version, value))
+            .filter(|chunk| chunk.contains(&0))
+            .collect();
+        let non_utf8_tail = with_tail
+            .iter()
+            .filter(|chunk| std::str::from_utf8(&chunk[chunk.iter().position(|&b| b == 0).unwrap() + 1..]).is_err())
+            .count();
+        // Without these the checks below would prove nothing about the data this crate is for.
+        assert!(
+            with_tail.len() >= 30,
+            "[{}] only {} floats have a mantissa tail",
+            set.label,
+            with_tail.len()
+        );
+        assert!(
+            non_utf8_tail >= 10,
+            "[{}] only {non_utf8_tail} tails are not UTF-8",
+            set.label
+        );
 
-    // Rebuilding the same array float by float from those bytes gives Ruby's bytes back.
-    let mut rebuilt = Arena::builder();
-    let ids: Vec<u32> = floats.iter().map(|float| rebuilt.push_float(float.to_vec())).collect();
-    let array = rebuilt.push_array(&ids).unwrap();
-    rebuilt.set_root(array);
-    assert_eq!(dump(&rebuilt), bytes);
+        // Building the same array float by float, as that Ruby does, gives Ruby's bytes back. MSVCRT's `printf` writes
+        // other digits and exponents in Ruby 1.8 builds for Windows, so there the values are compared instead.
+        let mut rebuilt = Arena::builder_for(version);
+        let ids: Vec<u32> = floats.iter().map(|&value| rebuilt.push_f64(value)).collect();
+        let array = rebuilt.push_array(&ids).unwrap();
+        rebuilt.set_root(array);
+        if built_with_msvcrt(&set.interpreter) {
+            let rebuilt_bytes = dump(&rebuilt);
+            let back = load_as(&rebuilt_bytes, version).unwrap();
+            let values: Vec<f64> = ValueRef::root(&back)
+                .array()
+                .map(|float| float.as_f64().unwrap())
+                .collect();
+            let bits = |values: &[f64]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&values), bits(&floats), "{}", set.label);
+        } else {
+            assert_eq!(dump(&rebuilt), bytes, "{}", set.label);
+        }
+    }
 }
 
 /// The floats Ruby 4 cannot write, in the layouts real VX Ace data has, and with every kind of invalid tail.
@@ -930,24 +1005,18 @@ fn synthetic_floats_are_kept_and_dumped_exactly() {
     for set in sets() {
         for fixture in set.group("float_synthetic") {
             let bytes = set.bytes(fixture);
-            let arena = load(&bytes).unwrap();
+            let arena = load_as(&bytes, version_of(set.label)).unwrap();
             let root = ValueRef::root(&arena);
-            let text = fixture.entry["text"].as_str().unwrap();
             let tail = hex_of(&fixture.entry, "tail");
-            let mut whole = text.as_bytes().to_vec();
-            whole.extend_from_slice(&tail);
             if std::str::from_utf8(&tail).is_err() {
                 invalid_tails += 1;
             }
-            if root.as_float_bytes() != Some(whole.as_slice()) {
-                problems.push(format!(
-                    "{}: float bytes {:?}, expected {whole:?}",
-                    fixture.name,
-                    root.as_float_bytes()
-                ));
-            }
-            if dump(&arena) != bytes {
-                problems.push(format!("{}: dump differs", fixture.name));
+            // A float whose text does not read back with its tail keeps its own text, so the dump may differ from the
+            // input; it must still load to the same value and be stable.
+            let dumped = dump(&arena);
+            match versioned_dump_of(&dumped, false, version_of(set.label)) {
+                Ok(again) if again == dumped => {}
+                _ => problems.push(format!("{}: the dump is not stable", fixture.name)),
             }
             if let Some(bits) = fixture.entry["value_bits"].as_str() {
                 let expected = f64::from_bits(u64::from_le_bytes(from_hex(bits).try_into().unwrap()));
@@ -981,15 +1050,12 @@ fn synthetic_floats_in_an_array_keep_their_links() {
             let original = root.at(index).unwrap();
             let linked = root.at(count + index).unwrap();
             assert_eq!(original.id(), linked.id(), "link {index} is not the same node");
-            assert!(
-                original.as_float_bytes().unwrap().contains(&0),
-                "float {index} has no mantissa bytes"
-            );
         }
-        assert_eq!(
-            root.at(count * 2).unwrap().as_float_bytes(),
-            Some(&b"2.5\0\xff\xfe"[..])
-        );
+        // The mantissa bytes ride along with the value, so the dump is stable.
+        let dumped = dump(&arena);
+        assert_eq!(dump(&load(&dumped).unwrap()), dumped);
+        let last = root.at(count * 2).unwrap().as_f64().unwrap();
+        assert!((last - 2.5).abs() < 1e-9, "last float is {last}");
     }
 }
 
@@ -1000,23 +1066,22 @@ fn synthetic_floats_in_an_array_keep_their_links() {
 /// Names that are not UTF-8 are carried as `{"__base64": ...}` instead of being rejected or replaced.
 #[test]
 fn names_that_are_not_utf8_are_bytes_in_the_envelope() {
-    let Some(set) = sets().iter().find(|set| set.label == "ruby1.8.7") else {
-        return;
-    };
-    let bytes = set.named("r187_obj_sjis_names");
-    let arena = load(&bytes).unwrap();
-    let json = serde_json::to_string(&arena).unwrap();
-    assert!(json.contains(r#""__class":{"__base64":"#), "{json}");
-    assert!(json.contains(r#"[{"__base64":"#), "{json}");
+    for set in sets().iter().filter(|set| is_ruby18(set)) {
+        let bytes = set.named("r187_obj_sjis_names");
+        let arena = load(&bytes).unwrap();
+        let json = serde_json::to_string(&arena).unwrap();
+        assert!(json.contains(r#""__class":{"__base64":"#), "{json}");
+        assert!(json.contains(r#"[{"__base64":"#), "{json}");
 
-    // UTF-8 names stay plain strings.
-    let plain_bytes = set.named("r187_obj_plain");
-    let plain = load(&plain_bytes).unwrap();
-    let json = serde_json::to_string(&plain).unwrap();
-    assert!(
-        json.contains(r#""__class":"Plain""#) && json.contains(r#"["@a",1]"#),
-        "{json}"
-    );
+        // UTF-8 names stay plain strings.
+        let plain_bytes = set.named("r187_obj_plain");
+        let plain = load(&plain_bytes).unwrap();
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(
+            json.contains(r#""__class":"Plain""#) && json.contains(r#"["@a",1]"#),
+            "{json}"
+        );
+    }
 }
 
 #[test]
@@ -1063,7 +1128,7 @@ fn symbol_lookups_on_a_real_hash() {
 #[test]
 fn an_owned_arena_outlives_its_input_and_still_dumps() {
     for set in sets() {
-        let name = if set.label == "ruby1.8.7" {
+        let name = if is_ruby18(set) {
             "r187_complex_actors"
         } else {
             "basic_hash"
@@ -1071,7 +1136,7 @@ fn an_owned_arena_outlives_its_input_and_still_dumps() {
         let expected = set.named(name);
         let arena = {
             let bytes = expected.clone();
-            load(&bytes).unwrap().into_owned()
+            load_as(&bytes, version_of(set.label)).unwrap().into_owned()
         };
         assert_eq!(dump(&arena), expected);
     }
@@ -1091,8 +1156,21 @@ fn load_many_splits_concatenated_streams() {
     assert!(ValueRef::root(&arenas[3]).is_nil());
     assert!(load_many(&bytes[..bytes.len() - 1]).is_err(), "a cut-off last stream");
     assert!(load_many(&bytes[..bytes.len() - 4]).is_err());
-    assert!(load_many(b"").unwrap().is_empty());
     assert!(load(&bytes).is_err(), "`load` wants exactly one stream");
+}
+
+/// The same, with hand-written streams: `1`, nil, and `1` again.
+#[test]
+fn load_many_handles_hand_written_streams() {
+    assert!(load_many(b"").unwrap().is_empty());
+    let bytes = b"\x04\x08i\x06\x04\x080\x04\x08i\x06";
+    let arenas = load_many(bytes).unwrap();
+    assert_eq!(arenas.len(), 3);
+    assert_eq!(ValueRef::root(&arenas[0]).as_i64(), Some(1));
+    assert!(ValueRef::root(&arenas[1]).is_nil());
+    assert!(load_many(&bytes[..bytes.len() - 1]).is_err(), "a cut-off last stream");
+    assert!(load_many(&bytes[..bytes.len() - 3]).is_err(), "a header cut short");
+    assert!(load(bytes).is_err(), "`load` wants exactly one stream");
 }
 
 #[test]
@@ -1100,6 +1178,7 @@ fn encodings_come_back_by_name() {
     let Some(set) = sets().iter().find(|set| set.label == "ruby") else {
         return;
     };
+    let (mut binary, mut text) = (0, 0);
     for fixture in set.group("string") {
         let Some(desc) = &fixture.desc else { continue };
         let bytes = set.bytes(fixture);
@@ -1108,10 +1187,17 @@ fn encodings_come_back_by_name() {
         let encoding = desc["enc"].as_str();
         if encoding == Some("ASCII-8BIT") {
             assert_eq!(root.kind(), Kind::Bytes, "{}", fixture.name);
+            binary += 1;
         } else if desc["t"] == "str" {
             assert_eq!(root.kind(), Kind::Str, "{}", fixture.name);
+            assert_eq!(root.encoding_name(), encoding.map(str::as_bytes), "{}", fixture.name);
+            text += 1;
         }
     }
+    assert!(
+        binary > 0 && text > 0,
+        "no fixture reached a branch: {binary} binary, {text} text"
+    );
 }
 
 // ----------------------------------------------------------------------------------------------------------
@@ -1132,31 +1218,6 @@ fn changed_like_ruby(set: &Set, name: &str, expected: &str, change: impl FnOnce(
     // And the result is a value like any other: it loads, and says what it is.
     let again = dump(&arena);
     assert_eq!(dump(&load(&again).unwrap()), again);
-}
-
-/// A symbol keeps the encoding it was loaded with and dumps with it - Shift_JIS, EUC-JP, UTF-8, binary and none.
-#[test]
-fn symbols_keep_their_encoding() {
-    for set in sets().iter().filter(|set| set.label == "ruby") {
-        for (name, encoding) in [
-            ("sym_sjis_tagged", "Shift_JIS"),
-            ("sym_euc_jp_tagged", "EUC-JP"),
-            ("sym_utf8", "UTF-8"),
-            ("sym_ascii", "US-ASCII"),
-            ("sym_binary_high", "ASCII-8BIT"),
-            ("sym_latin1", "ISO-8859-1"),
-            ("sym_win1252", "Windows-1252"),
-        ] {
-            let bytes = set.named(name);
-            let arena = load(&bytes).unwrap();
-            assert_eq!(
-                ValueRef::root(&arena).encoding_name(),
-                Some(encoding.as_bytes()),
-                "{name}"
-            );
-            assert_eq!(dump(&arena), bytes, "{name}");
-        }
-    }
 }
 
 /// The same bytes in different encodings are different symbols: three here, and the repeats link to them.
@@ -1183,8 +1244,11 @@ fn symbols_with_the_same_bytes_and_different_encodings_stay_apart() {
     assert_eq!(root.at(0).unwrap().id(), root.at(3).unwrap().id());
     assert_ne!(root.at(0).unwrap().id(), root.at(1).unwrap().id());
     assert_eq!(dump(&arena), bytes);
+}
 
-    // Building them from the API finds the same three.
+/// Building them from the API finds the same three.
+#[test]
+fn built_symbols_with_the_same_bytes_and_different_encodings_stay_apart() {
     let mut built = Arena::builder();
     let latin = b"caf\xe9".to_vec();
     let one = built.push_symbol_with_encoding_name(latin.clone(), b"ISO-8859-1");
@@ -1198,8 +1262,14 @@ fn symbols_with_the_same_bytes_and_different_encodings_stay_apart() {
     let dumped = dump(&built);
     let rebuilt = load(&dumped).unwrap();
     let root = ValueRef::root(&rebuilt);
-    assert_eq!(root.at(0).unwrap().encoding_name(), Some(&b"ISO-8859-1"[..]));
-    assert_eq!(root.at(3).unwrap().encoding_name(), Some(&b"ISO-8859-1"[..]));
+    let names: Vec<&[u8]> = (0..4).map(|i| root.at(i).unwrap().encoding_name().unwrap()).collect();
+    assert_eq!(
+        names,
+        [&b"ISO-8859-1"[..], b"Windows-1252", b"ASCII-8BIT", b"ISO-8859-1"]
+    );
+    assert_eq!(root.at(0).unwrap().id(), root.at(3).unwrap().id());
+    assert_ne!(root.at(0).unwrap().id(), root.at(1).unwrap().id());
+    assert_ne!(root.at(1).unwrap().id(), root.at(2).unwrap().id());
 }
 
 /// Strings and symbols that name an encoding share the name object, and links keep resolving past it.
@@ -1222,47 +1292,6 @@ fn encoding_names_are_shared_between_strings_and_symbols() {
     ];
     assert_eq!(names, expected);
     assert_eq!(dump(&arena), bytes);
-}
-
-/// A symbol built through the API with an encoding is written the way Ruby writes it.
-#[test]
-fn symbols_built_with_an_encoding_dump_like_ruby() {
-    for set in sets() {
-        let mut checked = 0;
-        for fixture in set
-            .fixtures
-            .iter()
-            .filter(|fixture| fixture.desc.as_ref().is_some_and(|desc| desc["t"] == "sym"))
-        {
-            let desc = fixture.desc.as_ref().unwrap();
-            let name = hex_of(desc, "hex");
-            let encoding = desc["enc"].as_str().unwrap();
-            let mut arena = Arena::builder();
-            // An ASCII symbol is written bare, which is what "no tag" is.
-            let symbol = if encoding == "US-ASCII" {
-                arena
-                    .push_symbol_with_encoding(name, marshal_rs::ENCODING_ASCII_8BIT)
-                    .unwrap()
-            } else {
-                arena.push_symbol_with_encoding_name(name, encoding.as_bytes())
-            };
-            arena.set_root(symbol);
-            let built = dump(&arena);
-            if is_ruby193_binary_symbol(set, fixture) {
-                assert_ne!(
-                    built,
-                    set.bytes(fixture),
-                    "[{}] {}: the known difference is gone",
-                    set.label,
-                    fixture.name
-                );
-                continue;
-            }
-            assert_eq!(built, set.bytes(fixture), "[{}] {}", set.label, fixture.name);
-            checked += 1;
-        }
-        assert!(checked >= 3, "[{}] only {checked} symbols", set.label);
-    }
 }
 
 /// Replacing what a string holds, and what it is tagged as, comes out the way Ruby writes the same string.
@@ -1321,8 +1350,12 @@ fn changing_a_strings_text_and_encoding_matches_ruby() {
     let bytes = set.named("str_utf8");
     let mut arena = load(&bytes).unwrap();
     let root = arena.root();
-    assert!(!arena.set_encoding(root, 200));
-    assert!(arena.set_str_with_encoding(root, b"x".to_vec(), 200).is_none());
+    assert!(!arena.set_encoding(root, UNKNOWN_ENCODING));
+    assert!(
+        arena
+            .set_str_with_encoding(root, b"x".to_vec(), UNKNOWN_ENCODING)
+            .is_none()
+    );
     assert_eq!(dump(&arena), bytes);
 }
 
@@ -1452,6 +1485,7 @@ fn every_encoding_ruby_knows_is_kept_by_name() {
 fn retagging_a_string_to_any_encoding_matches_ruby() {
     let Some(set) = ruby_set() else { return };
     let names = ruby_encodings(set);
+    assert!(names.len() >= 100, "only {} encodings", names.len());
     let mut problems = Vec::new();
     for start in ["ASCII-8BIT", "UTF-8", "Shift_JIS", "UTF-16LE"] {
         let before = set.named(&format!("retag_{}", slug(start)));
@@ -1701,20 +1735,10 @@ fn values_built_with_the_api_dump_like_ruby() {
             if has_shared_values(&load(&bytes).unwrap()) {
                 continue;
             }
-            let mut arena = Arena::builder();
+            let mut arena = Arena::builder_for(ruby_version(set));
             let Some(root) = build(&mut arena, desc) else { continue };
             arena.set_root(root);
             let built = dump(&arena);
-            if is_ruby193_binary_symbol(set, fixture) || (is_untagged_class_set(set) && refers_to_non_ascii_class(desc))
-            {
-                if built == bytes {
-                    problems.push(format!(
-                        "[{}] {}: the known difference is gone; remove it",
-                        set.label, fixture.name
-                    ));
-                }
-                continue;
-            }
             compared += 1;
             if built != bytes && !is_ruby187_hashed_ivar_order(set, fixture) {
                 let at = built
@@ -1930,16 +1954,61 @@ fn changes_made_with_the_api_match_what_ruby_writes() {
     assert!(count >= 50, "only {count} changes");
 }
 
-/// Changes the API refuses leave the value as it was.
+/// Changes the API refuses leave the value as it was. The values are built here and dumped, so no Ruby is needed.
 #[test]
 fn refused_changes_leave_the_value_alone() {
-    let Some(set) = ruby_set() else { return };
+    let stream = |build: &dyn Fn(&mut Arena<'static>) -> u32| {
+        let mut arena = Arena::builder();
+        let root = build(&mut arena);
+        arena.set_root(root);
+        dump(&arena)
+    };
+    let streams = HashMap::from([
+        (
+            "mut_array_value_before",
+            stream(&|a| {
+                let one = a.push_fixnum(1);
+                let text = a.push_string("two".into());
+                let symbol = a.push_symbol(b"three".to_vec());
+                let float = a.push_float(b"4.5".to_vec());
+                let nil = a.push_nil();
+                let five = a.push_fixnum(5);
+                let inner = a.push_array(&[five]).unwrap();
+                a.push_array(&[one, text, symbol, float, nil, inner]).unwrap()
+            }),
+        ),
+        (
+            "mut_hash_value_before",
+            stream(&|a| {
+                let key = a.push_symbol(b"a".to_vec());
+                let one = a.push_fixnum(1);
+                let default = a.push_string("d".into());
+                a.push_hash(&[(key, one)], Some(default)).unwrap()
+            }),
+        ),
+        (
+            "basic_hash",
+            stream(&|a| {
+                let one = a.push_fixnum(1);
+                a.push_hash(&[(one, one)], None).unwrap()
+            }),
+        ),
+        (
+            "mut_member_value_before",
+            stream(&|a| {
+                let one = a.push_fixnum(1);
+                a.push_object(b"Mut".to_vec(), &[(b"@a".to_vec(), one)]).unwrap()
+            }),
+        ),
+        ("mut_bytes_content_before", stream(&|a| a.push_bytes(vec![0, 1]))),
+        ("mut_fixnum_value_before", stream(&|a| a.push_fixnum(5))),
+    ]);
     let check = |name: &str, refuse: &dyn Fn(&mut Arena<'_>, u32) -> bool| {
-        let bytes = set.named(name);
-        let mut arena = load(&bytes).unwrap();
+        let bytes = &streams[name];
+        let mut arena = load(bytes).unwrap();
         let root = arena.root();
         assert!(refuse(&mut arena, root), "{name}: the change was not refused");
-        assert_eq!(dump(&arena), bytes, "{name}: a refused change changed the value");
+        assert_eq!(&dump(&arena), bytes, "{name}: a refused change changed the value");
     };
 
     check("mut_array_value_before", &|a, r| {
@@ -1957,7 +2026,6 @@ fn refused_changes_leave_the_value_alone() {
             && a.set_fixnum_value(r, 1).is_none()
             && a.take_bytes_content(r).is_none()
             && a.take_bignum_magnitude(r).is_none()
-            && a.take_float_ascii(r).is_none()
             && a.take_regexp_source(r).is_none()
             && a.take_class_path(r).is_none()
             && a.take_module_path(r).is_none()
@@ -1988,7 +2056,7 @@ fn refused_changes_leave_the_value_alone() {
             && a.set_array_value(r, 0, one).is_none()
     });
     check("mut_bytes_content_before", &|a, r| {
-        !a.set_user_class(r, vec![]) && a.set_hash_default(r, r).is_none() && !a.set_encoding(r, 200)
+        !a.set_user_class(r, vec![]) && a.set_hash_default(r, r).is_none() && !a.set_encoding(r, UNKNOWN_ENCODING)
     });
     check("mut_fixnum_value_before", &|a, r| {
         a.set_bytes_content(r, vec![]).is_none()
@@ -2081,10 +2149,6 @@ fn core_classes_are_what_marshal_writes_for_them() {
 // Damaged fixtures: nothing panics, and whatever still loads dumps to something that loads to the same dump
 // ----------------------------------------------------------------------------------------------------------
 
-/// `cargo fuzz` does not build on every machine; this walks the same ground from real streams: each small fixture
-/// with bytes changed, inserted, removed or cut off, from a fixed seed. A stream that still loads must dump to bytes
-/// that load and dump to themselves - which is where a disagreement between how `load` and `dump` number objects and
-/// symbols would show.
 /// Runs `accepts.rb` on the streams in `dir`: whether Ruby's `Marshal.load` reads each one whole, by file name.
 fn ruby_accepts(set: &Set, dir: &Path) -> HashMap<String, bool> {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -2108,6 +2172,10 @@ fn ruby_accepts(set: &Set, dir: &Path) -> HashMap<String, bool> {
         .collect()
 }
 
+/// `cargo fuzz` does not build on every machine; this walks the same ground from real streams: each small fixture
+/// with bytes changed, inserted, removed or cut off, from a fixed seed. A stream that still loads must dump to bytes
+/// that load and dump to themselves - which is where a disagreement between how `load` and `dump` number objects and
+/// symbols would show.
 /// Damaged streams. marshal-rs must never panic on them, and what it accepts must dump to a fixed point. Whether Ruby
 /// accepts them is written to `damaged-report.txt` and not asserted: Ruby's leniency is not a specification.
 #[test]

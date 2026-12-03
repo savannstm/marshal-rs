@@ -1,14 +1,12 @@
 //! Read cursors over an [`Arena`]. [`ValueRef`] is a `Copy` `(&Arena, ValueId)` pair. It does not implement
 //! `Index` (there is no stored value to borrow from); use [`ValueRef::at`] and [`ValueRef::get`].
 
-#[cfg(feature = "serde")]
-use crate::arena::SymId;
 use crate::{
-    arena::{Arena, Flags, Kind, ValueId},
+    arena::{Arena, Flags, Kind, SymId, ValueId, is_member_name},
     bignum,
 };
 #[cfg(feature = "alloc")]
-use alloc::{collections::BTreeMap, string::String};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 
 /// A read cursor into one node of an [`Arena`].
 #[derive(Clone, Copy)]
@@ -82,6 +80,20 @@ impl<'r, 'a> ValueRef<'r, 'a> {
         self.node().flags.contains(Flags::USER_CLASS)
     }
 
+    /// Whether this is a `Hash` that compares its keys by identity, which only Ruby 3.3+ writes.
+    #[must_use]
+    pub fn compare_by_identity(&self) -> bool {
+        let node = self.node();
+        node.kind == Kind::Hash
+            && node.flags.contains(Flags::USER_CLASS)
+            && (self.is_identity_subclass() || self.arena.symbol_bytes(node.class) == b"Hash")
+    }
+
+    /// Whether this is such a hash of a subclass, which [`ValueRef::class_name`] names.
+    pub(crate) fn is_identity_subclass(&self) -> bool {
+        self.node().bits & crate::arena::Node::IDENTITY_SUBCLASS != 0
+    }
+
     /// Module names this value was `extend`ed with (`TYPE_EXTENDED`), in
     /// declaration order.
     pub fn extensions(&self) -> impl Iterator<Item = &'r [u8]> + 'r {
@@ -105,7 +117,7 @@ impl<'r, 'a> ValueRef<'r, 'a> {
         match node.kind {
             Kind::Fixnum => Some(i64::from(node.a as i32)),
             Kind::Bignum => {
-                let bytes = trim_high_zeros(self.arena.blob(node.a));
+                let bytes = bignum::normalize_magnitude(self.arena.blob(node.a));
                 if bytes.len() > 8 {
                     return None;
                 }
@@ -143,20 +155,24 @@ impl<'r, 'a> ValueRef<'r, 'a> {
         Some(bignum::le_bytes_to_decimal(negative, magnitude))
     }
 
+    /// A `Float`'s number, as Ruby loads it from its text, mantissa bytes included. `None` for any other kind.
     #[must_use]
     pub fn as_f64(&self) -> Option<f64> {
         let node = self.node();
-        (node.kind == Kind::Float)
-            .then(|| self.arena.blob(node.a))
-            .and_then(float_text)
+        (node.kind == Kind::Float).then(|| node.float_value())
     }
 
-    /// The original ASCII text of a `Float` (e.g. `b"1.5"`, `b"inf"`),
-    /// verbatim as Marshal stored it.
+    /// The text `dump` writes for a `Float`, without its mantissa bytes (see [`Arena::set_mantissa_bytes`]). `None`
+    /// for any other kind.
     #[must_use]
-    pub fn as_float_bytes(&self) -> Option<&'r [u8]> {
-        let node = self.node();
-        (node.kind == Kind::Float).then(|| self.arena.blob(node.a))
+    pub fn as_float_text(&self) -> Option<Vec<u8>> {
+        self.float_dump().map(|(text, _)| text)
+    }
+
+    /// The text `dump` writes for a `Float` and its mantissa tail, if it writes one. `None` for any other kind.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn float_dump(&self) -> Option<(Vec<u8>, Option<Cow<'r, [u8]>>)> {
+        (self.node().kind == Kind::Float).then(|| self.arena.float_dump(self.id))
     }
 
     /// Raw bytes of a `Str` or `Bytes` node.
@@ -166,8 +182,8 @@ impl<'r, 'a> ValueRef<'r, 'a> {
         matches!(node.kind, Kind::Str | Kind::Bytes).then(|| self.arena.blob(node.a))
     }
 
-    /// Text of a `Str` or `Symbol` whose bytes are valid UTF-8, regardless of the declared encoding. `Bytes` never
-    /// yields `Some`; use [`ValueRef::as_bytes`] and transcode yourself.
+    /// Text of a `Symbol` whose bytes are valid UTF-8, or of a `Str` that is also declared UTF-8 or US-ASCII. For
+    /// other encodings, and for `Bytes`, use [`ValueRef::as_bytes`] and transcode yourself.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)] // the encoding id is a byte
     pub fn as_str(&self) -> Option<&'r str> {
@@ -311,9 +327,24 @@ impl<'r, 'a> ValueRef<'r, 'a> {
         })
     }
 
+    /// The key and value of a `Hash`'s entry `index`, without walking the ones before it.
+    #[must_use]
+    pub fn entry_at(&self, index: usize) -> Option<(Self, Self)> {
+        let node = self.node();
+        (node.kind == Kind::Hash && index < node.b as usize).then(|| {
+            let at = node.a as usize + index * 2;
+            (
+                Self::new(self.arena, self.arena.children[at]),
+                Self::new(self.arena, self.arena.children[at + 1]),
+            )
+        })
+    }
+
     /// Looks up a `Hash` entry by structural key equality. Linear scan - for many lookups on one big
     /// hash use [`ValueRef::symbol_index`]. Only `nil`, booleans, numbers, strings, symbols and arrays of
-    /// those compare equal by content; any other key (an object, a hash, ...) matches only itself.
+    /// those compare equal by content; any other key (an object, a hash, ...) matches only itself. Strings are
+    /// equal as in Ruby 4.0: the same bytes in the same encoding, or in any if they are empty, or ASCII in two
+    /// encodings that extend ASCII (a name outside the table is taken to).
     #[must_use]
     pub fn lookup(&self, key: ValueRef<'_, '_>) -> Option<Self> {
         self.entries().find(|(k, _)| value_eq(*k, key)).map(|(_, v)| v)
@@ -349,15 +380,17 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     /// `b"@hp"` for an object, or the bare member name for a struct.
     pub fn members(&self) -> impl ExactSizeIterator<Item = (&'r [u8], ValueRef<'r, 'a>)> + 'r {
         let arena = self.arena;
-        let node = arena.node(arena.resolve(self.id));
-        let (start, len) = if matches!(node.kind, Kind::Object | Kind::Struct) {
-            (node.a, node.b)
-        } else {
-            (0, 0)
-        };
-        (0..len).map(move |i| {
-            let (sym, v) = arena.members[(start + i) as usize];
-            (arena.symbol_bytes(sym), ValueRef::new(arena, v))
+        self.member_syms()
+            .map(move |(sym, value)| (arena.symbol_bytes(sym), value))
+    }
+
+    /// The name and value of an `Object`'s or `Struct`'s member `index`, without walking the ones before it.
+    #[must_use]
+    pub fn member_at(&self, index: usize) -> Option<(&'r [u8], Self)> {
+        let node = self.node();
+        (matches!(node.kind, Kind::Object | Kind::Struct) && index < node.b as usize).then(|| {
+            let (sym, value) = self.arena.members[node.a as usize + index];
+            (self.arena.symbol_bytes(sym), Self::new(self.arena, value))
         })
     }
 
@@ -365,9 +398,14 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     /// leading `@`).
     #[must_use]
     pub fn get(&self, name: &str) -> Option<Self> {
-        let wanted = name.as_bytes();
+        self.get_bytes(name.as_bytes())
+    }
+
+    /// [`ValueRef::get`] for a name that need not be UTF-8.
+    #[must_use]
+    pub fn get_bytes(&self, name: &[u8]) -> Option<Self> {
         self.members()
-            .find(|(n, _)| *n == wanted || n.strip_prefix(b"@") == Some(wanted))
+            .find(|(member, _)| is_member_name(member, name))
             .map(|(_, v)| v)
     }
 
@@ -375,10 +413,8 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     /// order. Rare: a string with extra ivars, or an array, hash, ... that has any.
     pub fn extra_ivars(&self) -> impl Iterator<Item = (&'r [u8], ValueRef<'r, 'a>)> + 'r {
         let arena = self.arena;
-        arena
-            .extra_ivars_of(self.id)
-            .iter()
-            .map(move |&(_, name, value)| (arena.symbol_bytes(name), ValueRef::new(arena, value)))
+        self.extra_ivar_syms()
+            .map(move |(sym, value)| (arena.symbol_bytes(sym), value))
     }
 
     /// A name symbol's bytes and the encoding tag it carries when that is not the one its bytes would be given
@@ -399,7 +435,6 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     }
 
     /// [`ValueRef::members`] with the names as symbols.
-    #[cfg(feature = "serde")]
     pub(crate) fn member_syms(&self) -> impl ExactSizeIterator<Item = (SymId, ValueRef<'r, 'a>)> + 'r {
         let arena = self.arena;
         let node = arena.node(arena.resolve(self.id));
@@ -415,7 +450,6 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     }
 
     /// [`ValueRef::extra_ivars`] with the names as symbols.
-    #[cfg(feature = "serde")]
     pub(crate) fn extra_ivar_syms(&self) -> impl Iterator<Item = (SymId, ValueRef<'r, 'a>)> + 'r {
         let arena = self.arena;
         arena
@@ -439,33 +473,51 @@ impl<'r, 'a> ValueRef<'r, 'a> {
         self.arena.node(self.id).flags.contains(Flags::USER_MARSHAL)
     }
 
-    /// True if this value is `_dump`-produced raw bytes (`TYPE_USERDEF`) -
-    /// always paired with `Kind::Bytes`.
+    /// True if this value is `_dump`-produced raw bytes (`TYPE_USERDEF`): a
+    /// `Kind::Bytes`, or a `Kind::Str` if an encoding came with them.
     #[must_use]
     pub fn is_user_defined(&self) -> bool {
         self.node().flags.contains(Flags::USER_DEFINED)
     }
 }
 
-/// Strips the most significant zero bytes of a little-endian magnitude.
-fn trim_high_zeros(bytes: &[u8]) -> &[u8] {
-    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
-    &bytes[..end]
+/// `String#eql?` between two `Str`/`Bytes` values; see [`ValueRef::lookup`].
+fn string_eq(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>) -> bool {
+    let extends_ascii = |name: Option<&[u8]>| {
+        !matches!(
+            name,
+            Some(
+                b"UTF-16"
+                    | b"UTF-16BE"
+                    | b"UTF-16LE"
+                    | b"UTF-32"
+                    | b"UTF-32BE"
+                    | b"UTF-32LE"
+                    | b"UTF-7"
+                    | b"IBM037"
+                    | b"CP50220"
+                    | b"CP50221"
+                    | b"ISO-2022-JP"
+                    | b"ISO-2022-JP-2"
+                    | b"ISO-2022-JP-KDDI"
+            )
+        )
+    };
+    let bytes = a.as_bytes();
+    bytes == b.as_bytes()
+        && bytes.is_some_and(|bytes| {
+            let (a, b) = (a.encoding_name(), b.encoding_name());
+            bytes.is_empty() || a == b || bytes.is_ascii() && extends_ascii(a) && extends_ascii(b)
+        })
 }
 
-/// A float's text as a number: Rust's float syntax (which includes `inf`, `-inf` and `nan`), up to the
-/// NUL after which Ruby before 1.9 appended mantissa bytes.
-pub(crate) fn float_text(bytes: &[u8]) -> Option<f64> {
-    core::str::from_utf8(bytes.split(|&b| b == 0).next()?)
-        .ok()?
-        .parse()
-        .ok()
-}
+/// How deep `value_eq` compares before calling two values unequal.
+#[doc(hidden)]
+pub const MAX_EQ_DEPTH: usize = 256;
 
 /// Structural equality for hash-key lookup, ignoring identity (content-equal values match, as in Ruby's `Hash#[]`).
 /// Bounded, so cyclic arrays compare unequal past the limit.
 fn value_eq(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>) -> bool {
-    const MAX_EQ_DEPTH: usize = 256;
     const MAX_EQ_STEPS: usize = 1 << 20;
 
     value_eq_within(a, b, MAX_EQ_DEPTH, &mut { MAX_EQ_STEPS })
@@ -483,15 +535,24 @@ fn value_eq_within(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>, depth: usize, steps
             (Some(x), Some(y)) => x == y,
             (None, None) => match (a.as_bignum_bytes(), b.as_bignum_bytes()) {
                 (Some((x_negative, x)), Some((y_negative, y))) => {
-                    x_negative == y_negative && trim_high_zeros(x) == trim_high_zeros(y)
+                    x_negative == y_negative && bignum::normalize_magnitude(x) == bignum::normalize_magnitude(y)
                 }
                 _ => false,
             },
             _ => false,
         },
-        (Kind::Float, Kind::Float) => a.as_float_bytes() == b.as_float_bytes(),
-        (Kind::Str, Kind::Str) | (Kind::Bytes, Kind::Bytes) => a.as_bytes() == b.as_bytes(),
-        (Kind::Symbol, Kind::Symbol) => a.as_symbol_bytes() == b.as_symbol_bytes(),
+        // Floats are equal by value (`0.0` and `-0.0` are one key, as in Ruby); the bits also match NaN with NaN.
+        #[allow(clippy::float_cmp)]
+        (Kind::Float, Kind::Float) => {
+            let (x, y) = (a.node().float_value(), b.node().float_value());
+            x == y || x.to_bits() == y.to_bits()
+        }
+        (Kind::Str | Kind::Bytes, Kind::Str | Kind::Bytes) => string_eq(a, b),
+        (Kind::Symbol, Kind::Symbol) => {
+            a.as_symbol_bytes() == b.as_symbol_bytes()
+                && a.encoding_id() == b.encoding_id()
+                && (a.encoding_id() != Some(crate::encoding::ENCODING_CUSTOM) || a.encoding_name() == b.encoding_name())
+        }
         (Kind::Array, Kind::Array) => {
             if depth == 0 || *steps == 0 {
                 return false;

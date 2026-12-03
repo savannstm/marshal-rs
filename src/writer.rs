@@ -2,7 +2,7 @@
 //! it does no symbol or object-link deduplication (that is [`mod@crate::dump`]'s job).
 
 use crate::wire::{self, Tag};
-use thiserror::Error;
+use core::fmt;
 
 /// Destination for emitted bytes: a fixed slice ([`SliceSink`]) or, under `alloc`, a `Vec<u8>`.
 #[allow(clippy::missing_errors_doc)]
@@ -11,11 +11,20 @@ pub trait Sink {
     fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
 }
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteError {
-    #[error("output buffer capacity exceeded")]
     BufferFull,
 }
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::BufferFull => f.write_str("output buffer capacity exceeded"),
+        }
+    }
+}
+
+impl core::error::Error for WriteError {}
 
 /// A [`Sink`] over a fixed-capacity slice; no allocation.
 pub struct SliceSink<'a> {

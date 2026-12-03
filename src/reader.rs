@@ -3,8 +3,8 @@
 //! Each [`Reader::next`] call yields one [`Token`]; the caller sequences nested values using their declared lengths.
 //! An `Ivar` wrapper's pairs come after the wrapped value, so read the value first, then [`Reader::next_ivar_count`].
 
-use crate::wire::{self, Tag};
-use thiserror::Error;
+use crate::wire::{self, RubyVersion, Tag};
+use core::fmt;
 
 /// A byte span into the input buffer, used by [`SymbolTable`] implementations
 /// to record where a symbol's bytes live without copying them.
@@ -49,7 +49,7 @@ impl SymbolTable for FixedSymbolTable<'_> {
 
     #[inline]
     fn get(&self, idx: u32) -> Option<Span> {
-        self.slots.get(idx as usize).copied()
+        self.slots.get(..self.len)?.get(idx as usize).copied()
     }
 }
 
@@ -146,37 +146,62 @@ pub enum Token<'a> {
     BeginIvar,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadError {
-    #[error("unexpected end of input at byte {offset}")]
-    UnexpectedEof { offset: usize },
-    #[error("not a Marshal 4.8 byte stream (bad 2-byte header)")]
+    UnexpectedEof {
+        offset: usize,
+    },
     InvalidHeader,
     /// A byte that is no type tag, or a known tag where a symbol must be (such as a nested `I`).
-    #[error("unexpected type tag {byte:#04x} at byte {offset}")]
-    InvalidTag { byte: u8, offset: usize },
-    #[error("symbol table capacity exceeded")]
+    InvalidTag {
+        byte: u8,
+        offset: usize,
+    },
     SymbolTableFull,
-    #[error("symbol link {idx} has no matching symbol")]
-    UnknownSymbolLink { idx: u32 },
-    #[error("object link {idx} has no matching object")]
-    UnknownObjectLink { idx: u32 },
-    #[error("declared length exceeds remaining input")]
+    UnknownSymbolLink {
+        idx: u32,
+    },
+    UnknownObjectLink {
+        idx: u32,
+    },
     LengthOverflow,
     /// A length or count is negative. Ruby reads a negative instance-variable count as no pairs and loads such a
     /// stream; no valid stream has one, so this crate refuses it.
-    #[error("negative length {value} at byte {offset}")]
-    NegativeLength { value: i32, offset: usize },
+    NegativeLength {
+        value: i32,
+        offset: usize,
+    },
     /// A complete value was read, but bytes follow it - see `load_many` for files that hold several.
-    #[error("unexpected data after the value, at byte {offset}")]
-    TrailingData { offset: usize },
+    TrailingData {
+        offset: usize,
+    },
     /// A construct the format allows but this crate does not implement (e.g. a symbol with a non-encoding ivar).
-    #[error("unsupported construct: {0}")]
     Unsupported(&'static str),
     /// A class or module name is empty. Ruby cannot look one up, so it refuses such a stream too.
-    #[error("empty class or module name at byte {offset}")]
-    EmptyName { offset: usize },
+    EmptyName {
+        offset: usize,
+    },
 }
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::UnexpectedEof { offset } => write!(f, "unexpected end of input at byte {offset}"),
+            Self::InvalidHeader => f.write_str("not a Marshal 4.8 byte stream (bad 2-byte header)"),
+            Self::InvalidTag { byte, offset } => write!(f, "unexpected type tag {byte:#04x} at byte {offset}"),
+            Self::SymbolTableFull => f.write_str("symbol table capacity exceeded"),
+            Self::UnknownSymbolLink { idx } => write!(f, "symbol link {idx} has no matching symbol"),
+            Self::UnknownObjectLink { idx } => write!(f, "object link {idx} has no matching object"),
+            Self::LengthOverflow => f.write_str("declared length exceeds remaining input"),
+            Self::NegativeLength { value, offset } => write!(f, "negative length {value} at byte {offset}"),
+            Self::TrailingData { offset } => write!(f, "unexpected data after the value, at byte {offset}"),
+            Self::Unsupported(msg) => write!(f, "unsupported construct: {msg}"),
+            Self::EmptyName { offset } => write!(f, "empty class or module name at byte {offset}"),
+        }
+    }
+}
+
+impl core::error::Error for ReadError {}
 
 /// How a symbol declared its encoding. Ruby writes a symbol with a non-ASCII name inside `TYPE_IVAR`, with the
 /// encoding as its one instance variable; an ASCII or binary symbol is written bare.
@@ -202,6 +227,8 @@ pub struct Reader<'a, 'b> {
     symbols: &'b mut dyn SymbolTable,
     last_symbol: u32,
     last_encoding: SymbolEncoding<'a>,
+    last_wrapped: bool,
+    version: Option<RubyVersion>,
 }
 
 #[allow(
@@ -212,7 +239,7 @@ pub struct Reader<'a, 'b> {
 )]
 impl<'a, 'b> Reader<'a, 'b> {
     /// Validates the 2-byte `\x04\x08` header and returns a reader positioned
-    /// just after it.
+    /// just after it. `symbols` must be empty: spans left from another stream would answer this one's links.
     pub fn new(buf: &'a [u8], symbols: &'b mut dyn SymbolTable) -> Result<Self, ReadError> {
         let Some(&[major, minor]) = buf.first_chunk::<2>() else {
             return Err(ReadError::InvalidHeader);
@@ -231,7 +258,17 @@ impl<'a, 'b> Reader<'a, 'b> {
             symbols,
             last_symbol: 0,
             last_encoding: SymbolEncoding::Bare,
+            last_wrapped: false,
+            version: None,
         })
+    }
+
+    /// Reads the rest of the stream as Ruby `version` does, for what the tokens themselves can tell: a bignum's
+    /// sign byte, negative instance variable counts (read as none), and the symbols that Ruby refuses. Without
+    /// this, any sign byte but `+` is negative and a negative count is an error.
+    #[inline]
+    pub fn set_version(&mut self, version: RubyVersion) {
+        self.version = Some(version);
     }
 
     #[inline]
@@ -256,6 +293,14 @@ impl<'a, 'b> Reader<'a, 'b> {
     #[must_use]
     pub const fn last_symbol_encoding(&self) -> SymbolEncoding<'a> {
         self.last_encoding
+    }
+
+    /// Whether the symbol the last token resolved was inside a `TYPE_IVAR` with no instance variables, as Ruby 1.9
+    /// writes a binary symbol.
+    #[inline]
+    #[must_use]
+    pub const fn last_symbol_wrapped(&self) -> bool {
+        self.last_wrapped
     }
 
     /// Bytes not yet consumed.
@@ -307,6 +352,15 @@ impl<'a, 'b> Reader<'a, 'b> {
         Ok(n as u32)
     }
 
+    /// An instance variable count. Every Ruby reads a negative one as none; see [`Reader::set_version`].
+    #[inline]
+    fn read_count(&mut self) -> Result<u32, ReadError> {
+        match self.read_len() {
+            Err(ReadError::NegativeLength { .. }) if self.version.is_some() => Ok(0),
+            count => count,
+        }
+    }
+
     /// Reads a symlink or object-link index. Only non-negativity is checked here; range is checked on resolution.
     #[inline]
     fn read_index(&mut self) -> Result<u32, ReadError> {
@@ -336,7 +390,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// A class or module name written as a symbol or symlink, at a class position. It must not be empty.
     fn read_class(&mut self) -> Result<&'a [u8], ReadError> {
         let offset = self.pos;
-        let name = self.read_unique()?;
+        let name = self.next_symbol()?;
         if name.is_empty() {
             return Err(ReadError::EmptyName { offset });
         }
@@ -353,17 +407,36 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// wrapper is read here too; see [`Reader::last_symbol_encoding`].
     fn read_unique(&mut self) -> Result<&'a [u8], ReadError> {
         self.last_encoding = SymbolEncoding::Bare;
+        self.last_wrapped = false;
         let tag = self.read_tag()?;
         if tag != Tag::Ivar {
-            return self.read_symbol_body(tag);
+            let bytes = self.read_symbol_body(tag)?;
+            if tag == Tag::Symbol && self.version.is_some_and(RubyVersion::is_1_9) && !bytes.is_ascii() {
+                return Err(ReadError::Unsupported(
+                    "Ruby 1.9 cannot read a non-ASCII symbol with no encoding",
+                ));
+            }
+            return Ok(bytes);
         }
         let inner = self.read_tag()?;
         let bytes = self.read_symbol_body(inner)?;
         let symbol = self.last_symbol;
         let mut encoding = SymbolEncoding::Bare;
-        for _ in 0..self.read_len()? {
+        let count = self.read_count()?;
+        for _ in 0..count {
             let name_tag = self.read_tag()?;
             let name = self.read_symbol_body(name_tag)?;
+            // Ruby 2.7 and later freeze symbols, and 1.9 cannot set the encoding of one it already made.
+            if inner == Tag::SymLink {
+                let refused = self.version.is_some_and(|version| {
+                    version >= RubyVersion::V2_7 || (version.is_1_9() && matches!(name, b"E" | b"encoding"))
+                });
+                if refused {
+                    return Err(ReadError::Unsupported(
+                        "Ruby cannot set an instance variable through a symbol link",
+                    ));
+                }
+            }
             encoding = match (self.read_tag()?, name) {
                 (Tag::True, b"E") => SymbolEncoding::Utf8,
                 (Tag::False, b"E") => SymbolEncoding::UsAscii,
@@ -381,6 +454,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
         self.last_symbol = symbol;
         self.last_encoding = encoding;
+        self.last_wrapped = count == 0;
         Ok(bytes)
     }
 
@@ -400,7 +474,12 @@ impl<'a, 'b> Reader<'a, 'b> {
                 let idx = self.read_index()?;
                 let span = self.symbols.get(idx).ok_or(ReadError::UnknownSymbolLink { idx })?;
                 self.last_symbol = idx;
-                Ok(&self.buf[span.offset as usize..(span.offset + span.len) as usize])
+                // The table is the caller's, so its span may belong to some other buffer.
+                let start = span.offset as usize;
+                start
+                    .checked_add(span.len as usize)
+                    .and_then(|end| self.buf.get(start..end))
+                    .ok_or(ReadError::UnknownSymbolLink { idx })
             }
             other => Err(ReadError::InvalidTag {
                 byte: other.byte(),
@@ -412,6 +491,11 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// Reads a symbol where the format requires one (a member or instance-variable name), resolving
     /// a `SymLink` and accepting the encoding wrapper Ruby puts around non-ASCII names.
     pub fn next_symbol(&mut self) -> Result<&'a [u8], ReadError> {
+        if self.version.is_some_and(RubyVersion::is_1_8) && self.buf.get(self.pos) == Some(&Tag::Ivar.byte()) {
+            return Err(ReadError::Unsupported(
+                "Ruby 1.8 cannot read a class or instance variable name with an encoding",
+            ));
+        }
         self.read_unique()
     }
 
@@ -419,7 +503,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// fully-resolved wrapped value. The caller then reads that many
     /// (symbol, value) pairs itself via [`Reader::next`].
     pub fn next_ivar_count(&mut self) -> Result<u32, ReadError> {
-        self.read_len()
+        self.read_count()
     }
 
     /// Reads the next token. There is no end-of-stream token; the caller tracks how many are due.
@@ -436,9 +520,20 @@ impl<'a, 'b> Reader<'a, 'b> {
                 Ok(Token::Symbol(self.read_unique()?))
             }
             Tag::Bignum => {
-                // Any byte but `+` is negative, as Ruby 1.8.7 and 1.9.3 read it; Ruby 4 rejects other bytes instead.
+                // Without a version, any byte but `+` is negative, as Ruby 1.8.7 and 1.9.3 read it.
                 let sign = self.read_byte()?;
-                let negative = sign != wire::SIGN_POSITIVE;
+                let negative = match self.version {
+                    Some(version) if version >= RubyVersion::V3_4 => {
+                        if sign != wire::SIGN_POSITIVE && sign != wire::SIGN_NEGATIVE {
+                            return Err(ReadError::Unsupported(
+                                "Ruby 3.4 and later refuse this bignum sign byte",
+                            ));
+                        }
+                        sign == wire::SIGN_NEGATIVE
+                    }
+                    Some(version) if version >= RubyVersion::V2_7 => sign == wire::SIGN_NEGATIVE,
+                    _ => sign != wire::SIGN_POSITIVE,
+                };
                 let word_len = self.read_len()? as usize;
                 let byte_len = word_len.checked_mul(2).ok_or(ReadError::LengthOverflow)?;
                 let magnitude_le = self.read_bytes(byte_len)?;
@@ -470,7 +565,7 @@ impl<'a, 'b> Reader<'a, 'b> {
             }
             Tag::Object => {
                 let class = self.read_class()?;
-                let len = self.read_len()?;
+                let len = self.read_count()?;
                 Ok(Token::BeginObject { class, len })
             }
             Tag::UserDef => {

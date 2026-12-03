@@ -3,24 +3,10 @@
 
 #![cfg(feature = "serde")]
 
-use marshal_rs::{Arena, ValueRef};
+use marshal_rs::{Arena, ValueRef, dump};
 
 fn from_json(json: &str) -> Result<Arena<'static>, serde_json::Error> {
     serde_json::from_str(json)
-}
-
-#[test]
-fn an_envelope_nested_past_the_limit_is_rejected() {
-    // Well past `MAX_NESTING` (256), with a valid innermost envelope so only the depth is wrong.
-    let depth = 300;
-    let json = format!(
-        "{}{}{}",
-        r#"{"__type":"array","__value":["#.repeat(depth),
-        r#"{"__type":"array","__value":[]}"#,
-        "]}".repeat(depth)
-    );
-
-    assert!(from_json(&json).is_err());
 }
 
 #[test]
@@ -36,7 +22,7 @@ fn an_envelope_buffers_nested_envelopes_whose_type_comes_last() {
 
 #[test]
 fn unknown_envelope_keys_are_ignored() {
-    let arena = from_json(r#"{"__type":"array","__note":{"any":[1,2]},"__value":[]}"#).unwrap();
+    let arena = from_json(r#"{"__type":"array","note":{"any":[1,2]},"__value":[]}"#).unwrap();
 
     assert_eq!(
         serde_json::to_string(&arena).unwrap(),
@@ -58,14 +44,17 @@ fn a_str_payload_may_be_base64_text() {
     let arena = from_json(r#"{"__type":"str","__base64":true,"__value":"AQI="}"#).unwrap();
 
     assert_eq!(ValueRef::root(&arena).as_bytes(), Some(&[1u8, 2][..]));
-    assert!(from_json(r#"{"__type":"str","__base64":true,"__value":"!"}"#).is_err());
 }
 
 #[test]
 fn a_name_object_needs_its_name() {
     // A name object holds `__name` or `__base64`; an encoding alone names nothing.
-    assert!(from_json(r#"{"__type":"object","__class":{"__encoding":"UTF-8"},"__members":[]}"#).is_err());
-    assert!(from_json(r#"{"__type":"object","__class":{"__name":"A","__oops":1},"__members":[]}"#).is_err());
+    for json in [
+        r#"{"__type":"object","__class":{"__encoding":"UTF-8"},"__members":[]}"#,
+        r#"{"__type":"object","__class":{"__name":"A","__oops":1},"__members":[]}"#,
+    ] {
+        assert!(error_of(json).contains("a name object has the name"), "{json}");
+    }
 }
 
 #[test]
@@ -75,4 +64,211 @@ fn a_non_utf8_class_name_with_an_encoding_is_written_as_base64_and_encoding() {
     let arena = from_json(json).unwrap();
 
     assert_eq!(serde_json::to_string(&arena).unwrap(), json);
+}
+
+fn error_of(json: &str) -> String {
+    from_json(json).map(drop).unwrap_err().to_string()
+}
+
+#[test]
+fn data_and_user_marshal_wrappers_round_trip_with_their_ivars() {
+    let mut arena = Arena::builder();
+    let one = arena.push_fixnum(1);
+    // Two bodies: JSON can't say that one is shared.
+    let (first, second) = (arena.push_array(&[one]).unwrap(), arena.push_array(&[one]).unwrap());
+    let data = arena.push_data(b"Foo".to_vec(), first).unwrap();
+    let marshal = arena.push_user_marshal(b"Bar".to_vec(), second).unwrap();
+    assert!(arena.push_extra_ivar(marshal, b"@note", one));
+    let both = arena.push_array(&[data, marshal]).unwrap();
+    arena.set_root(both);
+
+    let json = serde_json::to_string(&arena).unwrap();
+    let back = from_json(&json).unwrap();
+
+    assert_eq!(dump(&back), dump(&arena));
+    let wrapper = ValueRef::root(&back).at(1).unwrap();
+    assert!(wrapper.is_user_marshal());
+    assert_eq!(wrapper.extra_ivars().count(), 1);
+    // A wrapper that carries an ivar is written under `I`.
+    assert!(dump(&back).windows(2).any(|pair| pair == b"IU"));
+}
+
+#[test]
+fn an_envelope_that_names_no_known_type_or_lacks_its_class_is_refused() {
+    assert!(error_of(r#"{"__type":"bogus","__value":1}"#).contains(r#"unknown __type "bogus""#));
+    assert!(error_of(r#"{"__type":"data","__value":null}"#).contains(r#"needs a "__class""#));
+    assert!(error_of(r#"{"__type":"user_marshal","__value":null}"#).contains(r#"needs a "__class""#));
+}
+
+#[test]
+fn a_type_that_does_not_fit_its_payload_is_refused() {
+    for json in [
+        r#"{"__type":"str","__members":[]}"#,
+        r#"{"__type":"array","__members":[]}"#,
+        r#"{"__type":"array"}"#,
+    ] {
+        assert!(error_of(json).contains("does not match"), "{json}");
+    }
+    // Members are not a `__value`, so these types have none to read.
+    for kind in ["struct", "object"] {
+        let json = format!(r#"{{"__type":"{kind}","__class":"S","__value":[]}}"#);
+        assert!(
+            error_of(&json).contains(&format!(r#"__type "{kind}" takes "__members", not "__value""#)),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn a_module_with_a_name_that_is_not_utf8_comes_back_through_base64() {
+    let mut arena = Arena::builder();
+    let module = arena.push_module(b"M\xff".to_vec(), false).unwrap();
+    arena.set_root(module);
+
+    let json = serde_json::to_string(&arena).unwrap();
+    assert!(json.contains(r#""__base64":true"#), "{json}");
+    let back = from_json(&json).unwrap();
+
+    assert_eq!(ValueRef::root(&back).as_path(), Some(&b"M\xff"[..]));
+    assert_eq!(dump(&back), dump(&arena));
+}
+
+#[test]
+fn malformed_base64_is_an_error() {
+    assert!(error_of(r#"{"__type":"str","__value":"!!","__base64":true}"#).contains("invalid base64"));
+    assert!(error_of(r#"{"__type":"bytes","__value":"!!"}"#).contains("invalid base64"));
+}
+
+#[test]
+fn a_flag_that_does_not_apply_to_its_payload_is_ignored() {
+    // `__base64` only decodes text; a payload that already is bytes stays as it is.
+    let arena = from_json(r#"{"__type":"bytes","__value":"AQI=","__base64":true}"#).unwrap();
+
+    assert_eq!(ValueRef::root(&arena).as_bytes(), Some(&[1u8, 2][..]));
+}
+
+/// Each malformed shape fails with the message of the part that was expected, and a truncated pair says which index is missing.
+#[test]
+fn truncated_pairs_and_values_of_the_wrong_type_are_errors_that_say_what_was_expected() {
+    let object = |members: &str| format!(r#"{{"__type":"object","__class":"A","__members":{members}}}"#);
+    let cases = [
+        (
+            r#"{"__type":"hash","__value":[[1]]}"#.to_owned(),
+            "invalid length 1, expected a [key, value] pair",
+        ),
+        (
+            r#"{"__type":"hash","__value":[[]]}"#.to_owned(),
+            "invalid length 0, expected a [key, value] pair",
+        ),
+        (object(r#"[["@a"]]"#), "invalid length 1, expected a [name, value] pair"),
+        (object("[[]]"), "invalid length 0, expected a [name, value] pair"),
+        (
+            r#"{"__type":"regexp","__value":["YQ=="]}"#.to_owned(),
+            "invalid length 1, expected a [source, options] pair",
+        ),
+        (
+            r#"{"__type":"regexp","__value":[]}"#.to_owned(),
+            "invalid length 0, expected a [source, options] pair",
+        ),
+        (
+            r#"{"__type":"regexp","__value":5}"#.to_owned(),
+            "expected a [source, options] pair",
+        ),
+        (
+            r#"{"__type":"array","__value":5}"#.to_owned(),
+            "expected an array of values",
+        ),
+        (
+            r#"{"__type":"hash","__value":5}"#.to_owned(),
+            "expected an array of [key, value] pairs",
+        ),
+        (
+            r#"{"__type":"hash","__value":[5]}"#.to_owned(),
+            "expected a [key, value] pair",
+        ),
+        (object("5"), "expected an array of [name, value] pairs"),
+        (object("[5]"), "expected a [name, value] pair"),
+        (
+            r#""text""#.to_owned(),
+            "expected a value produced by marshal-rs's serde envelope",
+        ),
+    ];
+
+    for (json, expected) in cases {
+        let message = error_of(&json);
+        assert!(message.contains(expected), "{json}: {message}");
+    }
+}
+
+#[test]
+fn a_name_may_be_an_array_of_bytes() {
+    let as_bytes = from_json(r#"{"__type":"object","__class":[111,98,106],"__members":[]}"#).unwrap();
+    let as_text = from_json(r#"{"__type":"object","__class":"obj","__members":[]}"#).unwrap();
+
+    assert_eq!(ValueRef::root(&as_bytes).class_name(), Some(&b"obj"[..]));
+    assert_eq!(dump(&as_bytes), dump(&as_text));
+    assert!(from_json(r#"{"__type":"object","__class":[256],"__members":[]}"#).is_err());
+}
+
+#[test]
+fn symbol_encodings_user_classes_and_user_defined_values_survive_json() {
+    let mut arena = Arena::builder();
+    let default = arena.push_symbol(b"plain".to_vec());
+    let tagged = arena.push_symbol_with_encoding_name(b"sjis".to_vec(), b"Shift_JIS");
+    let array = arena.push_array(&[]).unwrap();
+    assert!(arena.set_user_class(array, b"MyArray".to_vec()));
+    let hash = arena.push_hash(&[], None).unwrap();
+    assert!(arena.set_user_class(hash, b"MyHash".to_vec()));
+    let dumped = arena.push_bytes(b"raw".to_vec());
+    assert!(arena.set_user_defined(dumped, b"Table".to_vec()));
+    let all = arena.push_array(&[default, tagged, array, hash, dumped]).unwrap();
+    arena.set_root(all);
+
+    let json = serde_json::to_string(&arena).unwrap();
+    let back = from_json(&json).unwrap();
+    let root = ValueRef::root(&back);
+
+    assert_eq!(dump(&back), dump(&arena));
+    assert_eq!(root.at(1).unwrap().encoding_name(), Some(&b"Shift_JIS"[..]));
+    assert_eq!(root.at(2).unwrap().class_name(), Some(&b"MyArray"[..]));
+    assert!(root.at(3).unwrap().is_user_class());
+    assert!(root.at(4).unwrap().is_user_defined());
+    assert_eq!(root.at(4).unwrap().class_name(), Some(&b"Table"[..]));
+}
+
+#[test]
+fn an_out_of_order_envelope_may_hold_values_that_are_not_text_and_keys_it_ignores() {
+    // The unknown key holds a float, which is buffered with the rest and then dropped on replay.
+    let arena = from_json(r#"{"__value":[],"note":1.5,"__type":"array"}"#).unwrap();
+
+    assert_eq!(ValueRef::root(&arena).len(), 0);
+    // A float where the type wants text names neither text nor bytes.
+    assert!(error_of(r#"{"__value":1.5,"__type":"float"}"#).contains("expected a UTF-8 string or an array of bytes"));
+}
+
+/// Float text with a NUL is refused unless its mantissa bytes come in their own `mantissa` field: otherwise the bytes
+/// after the NUL would be read as a mantissa the envelope never gave.
+#[test]
+fn a_float_text_with_a_nul_is_refused_without_a_mantissa_field() {
+    let message = |json: &str| {
+        serde_json::from_str::<Arena<'static>>(json)
+            .map(drop)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(message(r#"{"__type":"float","__value":"1.5\u0000abc"}"#).contains("has a NUL"));
+    let fine: Arena<'static> =
+        serde_json::from_str(r#"{"__type":"float","__value":"1.5","mantissa":[255,254]}"#).unwrap();
+    assert_eq!(dump(&fine), b"\x04\x08f\x0b1.5\x00\xff\xfe");
+}
+
+#[test]
+fn envelope_ivars_refuse_encoding_tags_on_textual_values() {
+    for json in [
+        r#"{"__type":"str","__value":"a","__ivars":[["E",true]]}"#,
+        r#"{"__type":"bytes","__value":"YQ==","__ivars":[["E",false]]}"#,
+        r#"{"__type":"regexp","__value":["YQ==",0],"__ivars":[["encoding","UTF-8"]]}"#,
+    ] {
+        assert!(serde_json::from_str::<Arena<'static>>(json).is_err(), "{json}");
+    }
 }

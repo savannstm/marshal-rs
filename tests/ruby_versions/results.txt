@@ -1,0 +1,1307 @@
+== Interpreters
+ruby 1.8.1 (2003-12-25) [i386-mingw32]
+ruby 1.8.7 (2013-06-27 patchlevel 374) [i386-mingw32]
+ruby 1.9.2p330 (2014-08-07 revision 47094) [i386-mingw32]
+ruby 1.9.3p551 (2014-11-13 revision 48407) [i386-mingw32]
+ruby 2.7.8p225 (2023-03-30 revision 1f4d455848) [x64-mingw32]
+ruby 3.3.14 (2026-11-19 revision f4c37f481b) [x64-mingw-ucrt]
+ruby 3.4.13 (2026-11-19 revision 48857d6f2e) +PRISM [x64-mingw-ucrt]
+ruby 4.0.10 (2026-11-19 revision a704b7cd95) +PRISM [x64-mingw-ucrt]
+
+== Probes (probe.rb)
+L01.sign_x
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: -1
+    2.7.8, 3.3.14: 1
+    3.4.13, 4.0.10: !ArgumentError: invalid Bignum sign
+L01.sign_nul
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: -1
+    2.7.8, 3.3.14: 1
+    3.4.13, 4.0.10: !ArgumentError: invalid Bignum sign
+L01.sign_space
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: -1
+    2.7.8, 3.3.14: 1
+    3.4.13, 4.0.10: !ArgumentError: invalid Bignum sign
+L01.sign_zero
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: -1
+    2.7.8, 3.3.14: 1
+    3.4.13, 4.0.10: !ArgumentError: invalid Bignum sign
+L01.sign_minus  ALL: -1
+L01.sign_plus  ALL: 1
+L02.len0_plus  ALL: 0
+L02.len0_minus  ALL: 0
+L03.neglen_1
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: !ArgumentError: negative string size (or size too big)
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: negative length
+L03.neglen_5
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: !ArgumentError: negative string size (or size too big)
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: negative length
+L04.leading_zeros  ALL: 1 redump=i\x06
+L05.neg_array
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: !ArgumentError: negative array size (or size too big)
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: negative length
+L05.neg_hash
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !ArgumentError: marshal data too short
+    2.7.8: !RuntimeError: st_table too big
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: negative length
+L05.neg_hashdef
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !ArgumentError: marshal data too short
+    2.7.8: !RuntimeError: st_table too big
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: negative length
+L05.neg_string  ALL: !ArgumentError: negative string size (or size too big)
+L05.neg_ivarcount  ALL: "a"
+L07.float[NaN]  ALL: 0
+L07.float[Infinity]  ALL: 0
+L07.float[-Infinity]
+    1.8.1: -0
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 0
+L07.float[+inf]  ALL: 0
+L07.float[INF]  ALL: 0
+L07.float[-nan]
+    1.8.1: -0
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 0
+L07.float[nan]  ALL: nan
+L07.float[inf]
+    1.8.1: inf
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Inf
+L07.float[-inf]
+    1.8.1: -inf
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: -Inf
+L07.float[0x10]
+    1.8.1, 1.8.7: 0
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 16
+L07.float[1_000]  ALL: 1
+L07.float[ 1.5]  ALL: 1.5
+L07.float[1.5abc]  ALL: 1.5
+L07.float[abc]  ALL: 0
+L07.float[]  ALL: 0
+L07.float[1e5]  ALL: 100000
+L07.float[1.]  ALL: 1
+L07.float[.5]  ALL: 0.5
+L07.float[empty]  ALL: 0
+L08.tail_ff_fe  ALL: 1.5000000000145515
+L08.tail_00_01  ALL: 1.5000000000000002
+L08.tail_99_9a  ALL: 1.5000000000087312
+L08.tail_empty  ALL: 1.5
+L08.tail_old_0.1  ALL: 0.10000000000000001
+L08.tail_short_text_tail  ALL: 0.10000000000000001
+L08.tail_1.2_tail  ALL: 1.2
+L08.tail_inf_tail
+    1.8.1: inf
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Inf
+L09.regopt_ff
+    1.8.1, 1.8.7: /a/mix options=7
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: /a/mixn options=55
+L09.regopt_10
+    1.8.1, 1.8.7: /a/n options=16
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: /a/ options=16
+L09.regopt_20
+    1.8.1, 1.8.7: /a/e options=32
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: /a/n options=32
+L09.regopt_40
+    1.8.1, 1.8.7: /a/u options=64
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: /a/ options=0
+L09.regopt_80  ALL: /a/ options=0
+L09.regopt_08  ALL: /a/ options=0
+L10.version_4_0  ALL: nil
+L10.version_4_7  ALL: nil
+L10.version_4_9  ALL: !TypeError: incompatible marshal file format (can't be read) format version 4.8 required; 4.9 given
+L10.version_3_8  ALL: !TypeError: incompatible marshal file format (can't be read) format version 4.8 required; 3.8 given
+L10.version_5_8  ALL: !TypeError: incompatible marshal file format (can't be read) format version 4.8 required; 5.8 given
+L11.trailing  ALL: 1
+L13.int5_2^30
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: -1073741824 redump=i\xfc\x00\x00\x00\xc0
+    2.7.8: 1073741824 redump=i\x04\x00\x00\x00@
+L13.int5_2^31-1
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: -1 redump=i\xfa
+    2.7.8: 2147483647 redump=i\x04\xff\xff\xff\x7f
+L13.int5_0x80000000
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: 0 redump=i\x00
+    2.7.8: -2147483648 redump=i\xfc\x00\x00\x00\x80
+L13.int5_0xffffffff  ALL: -1 redump=i\xfa
+L13.int5_neg_-2^30-1
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: 1073741823 redump=i\x04\xff\xff\xff?
+    2.7.8: -1073741825 redump=i\xfc\xff\xff\xff\xbf
+L13.int5_neg_0  ALL: 0 redump=i\x00
+L13.int5_neg_-2^31-1
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: -1 redump=i\xfa
+    2.7.8: 2147483647 redump=i\x04\xff\xff\xff\x7f
+L14.extreme[1e300]
+    1.8.1: nan
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 1.0000000000000001e+300
+L14.extreme[1e+300]
+    1.8.1: nan
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 1.0000000000000001e+300
+L14.extreme[1e100]  ALL: 1e+100
+L14.extreme[1e-300]  ALL: 1e-300
+L14.extreme[5e-324]
+    1.8.1: 0
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 4.9406564584124654e-324
+L14.extreme[2.2250738585072014e-308]
+    1.8.1: 0
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 2.2250738585072014e-308
+L14.extreme[1.7976931348623157e308]
+    1.8.1: inf
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 1.7976931348623157e+308
+L14.extreme[1e308]
+    1.8.1: nan
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 1e+308
+L14.extreme[1.0000000000000001e+300]
+    1.8.1: 1.0000000000000002e+300
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: 1.0000000000000001e+300
+X01.ivar_on_nil
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: nil
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen NilClass: nil
+X01.ivar_on_true
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: true
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen TrueClass: true
+X01.ivar_on_fixnum
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: 1
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Integer: 1
+X01.ivar_on_symbol  ALL: :q
+X01.ivar_on_float
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: 1
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Float: 1.0
+X01.ivar_on_bignum
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: 18446744073709551616
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Integer: 18446744073709551616
+X02.extend_float
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: 1
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: can't define singleton
+X02.extend_nil  ALL: nil
+X02.extend_fixnum  ALL: !TypeError: can't define singleton
+X03.class_ref_bare
+    1.8.1, 1.8.7: ok
+    1.9.2, 1.9.3: !ArgumentError: undefined class/module R\xc3\xa9
+    2.7.8: !ArgumentError: undefined class/module "R\x5cxC3\x5cxA9"
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: undefined class/module R\x5cxC3\x5cxA9
+X03.class_ref_Etrue
+    1.8.1, 1.8.7, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !ArgumentError: undefined class/module R\xc3\xa9
+    2.7.8: !ArgumentError: undefined class/module "R\x5cxC3\x5cxA9"
+X03.module_ref_bare
+    1.8.1, 1.8.7: ok
+    1.9.2, 1.9.3: !ArgumentError: undefined class/module M\xc3\xa9
+    2.7.8: !ArgumentError: undefined class/module "M\x5cxC3\x5cxA9"
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: undefined class/module M\x5cxC3\x5cxA9
+X03.module_ref_Etrue
+    1.8.1, 1.8.7, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !ArgumentError: undefined class/module M\xc3\xa9
+    2.7.8: !ArgumentError: undefined class/module "M\x5cxC3\x5cxA9"
+X03.ascii_class_ref_Etrue
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: ok
+    2.7.8: !TypeError: can't override instance variable of class `Plain'
+X04.obj_classname_bare
+    1.8.1, 1.8.7: ok
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+    2.7.8: !ArgumentError: undefined class/module "R\x5cxC3\x5cxA9"
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: undefined class/module R\x5cxC3\x5cxA9
+X04.obj_classname_tagged
+    1.8.1, 1.8.7: !ArgumentError: marshal data too short
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ok
+X04.ivarname_bare
+    1.8.1, 1.8.7, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+X04.ivarname_tagged
+    1.8.1, 1.8.7: !ArgumentError: marshal data too short
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ok
+X05.sym_value_bare
+    1.8.1, 1.8.7, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+X05.sym_value_Etrue  ALL: ok
+X05.sym_binary_bare
+    1.8.1, 1.8.7, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+X05.sym_binary_emptyI
+    1.8.1, 1.8.7, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+X06.identity_hash
+    1.8.1, 1.8.7: Hash identity=no such method
+    1.9.2, 1.9.3, 2.7.8: Hash identity=false
+    3.3.14, 3.4.13, 4.0.10: Hash identity=true
+X07.string_unknown_encoding
+    1.8.1, 1.8.7: - ivars=[]
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ASCII-8BIT ivars=[]
+X07.string_Etrue
+    1.8.1, 1.8.7: - ivars=[] redump=I"\x06a\x06:\x06ET
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: UTF-8 ivars=[] redump=I"\x06a\x06:\x06ET
+S01.link_symbol  ALL: [\x07:\x06a;\x00
+S01.link_string
+    1.8.1, 1.8.7: [\x07"\x06x@\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x07I"\x06x{E}@\x06
+S01.link_float_same_obj  ALL: [\x07f\x080.5@\x06
+S01.link_float_literals
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: [\x07f\x080.5f\x080.5
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x07f\x080.5@\x06
+S01.link_float_computed
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: [\x07f\x080.5f\x080.5
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x07f\x080.5@\x06
+S01.link_float_1e300
+    1.8.1: [\x07f\x08nan@\x06
+    1.8.7, 1.9.2: [\x07f\x1f1....x9c@\x06
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x07f\x0a1e...300@\x06
+S01.link_bignum_same_obj  ALL: [\x07l+\x0a\x00\x00\x00\x00\x00\x00\x00\x00@\x00@\x06
+S01.link_bignum_2^40  ALL: [\x07l+\x08\x00\x00\x00\x00\x00\x01@\x06
+S01.link_bignum_2^30  ALL: [\x07l+\x07\x00\x00\x00@@\x06
+S01.link_fixnum  ALL: [\x07i\x06i\x06
+S01.link_array  ALL: [\x07[\x00@\x06
+S01.link_after_bignum  ALL: [\x08l+\x08\x00\x00\x00\x00\x00\x01"\x06x@\x07
+S02.bignum_pos  ALL: l+\x0a\x00\x00\x00\x00\x00\x00\x00\x00@\x00
+S02.bignum_neg  ALL: l-\x0a\x00\x00\x00\x00\x00\x00\x00\x00@\x00
+S03.U  ALL: U:\x07Umi\x06
+S03.u  ALL: u:\x07Ud\x06x
+S03.e  ALL: e:\x08Exto:\x0bObject\x00
+S03.C  ALL: C:\x09Str2"\x06x
+S05.c_names_module
+    1.8.1, 1.8.7: !ArgumentError: Comparable does not refer class
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: Comparable does not refer to class
+S05.m_names_class
+    1.8.1, 1.8.7: !ArgumentError: String does not refer module
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: String does not refer to module
+S05.M_names_class  ALL: String
+S05.undefined_class  ALL: !ArgumentError: undefined class/module Zzz
+S05.undefined_obj  ALL: !ArgumentError: undefined class/module Zzz
+S06.bad_link  ALL: !ArgumentError: dump format error (unlinked)
+S06.bad_symlink  ALL: !ArgumentError: bad symbol
+S07.empty_input  ALL: !ArgumentError: marshal data too short
+S07.header_only  ALL: !ArgumentError: marshal data too short
+S07.truncated_bignum  ALL: !ArgumentError: marshal data too short
+S07.string_count_big  ALL: !ArgumentError: marshal data too short
+S07.ivar_count_big  ALL: !ArgumentError: marshal data too short
+S07.array_count_big  ALL: !ArgumentError: marshal data too short
+D32.int_2^30-1  ALL: i\x04\xff\xff\xff?
+D32.int_2^30  ALL: l+\x07\x00\x00\x00@
+D32.int_-2^30  ALL: i\xfc\x00\x00\x00\xc0
+D32.int_-2^30-1  ALL: l-\x07\x01\x00\x00@
+D32.int_2^62  ALL: l+\x09\x00\x00\x00\x00\x00\x00\x00@
+D33.float_0.1
+    1.8.1, 1.8.7, 1.9.2: f\x1b0.10000000000000001\x00\x99\x9a
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x080.1
+D33.float_third
+    1.8.1, 1.8.7, 1.9.2: f\x1b0.33333333333333331\x00UU
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x170.3333333333333333
+D33.float_1.5  ALL: f\x081.5
+D33.float_100.0
+    1.8.1, 1.8.7, 1.9.2: f\x08100
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x081e2
+D33.float_1e16
+    1.8.1, 1.8.7, 1.9.2: f\x1810000000000000000\x00\x80
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x091e16
+D33.float_1e17
+    1.8.1, 1.8.7, 1.9.2: f\x0c1e+17\x00\xa0
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x091e17
+D33.float_1.5e-9
+    1.8.1, 1.8.7, 1.9.2: f\x0f1.5e-09\x00A\xdf
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0b1.5e-9
+D33.float_0.0001
+    1.8.1, 1.8.7, 1.9.2: f\x0e0.0001\x00C-
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0b0.0001
+D33.float_1e100
+    1.8.1, 1.8.7, 1.9.2: f\x0e1e+100\x00\xc3}
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0a1e100
+D33.float_123456789012345.0
+    1.8.1, 1.8.7, 1.9.2: f\x17123456789012345\x00\xde@
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x14123456789012345
+D33.float_5e-324
+    1.8.1: f\x060
+    1.8.7, 1.9.2: f\x1c4.9406564584124654e-324
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0b5e-324
+D33.float_max
+    1.8.1, 1.8.7, 1.9.2: f\x1f1.7976931348623157e+308\x00\xff\xff
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x1b1.7976931348623157e308
+D33.float_nan  ALL: f\x08nan
+D33.float_inf  ALL: f\x08inf
+D33.float_-inf  ALL: f\x09-inf
+D33.float_-0.0  ALL: f\x07-0
+D33.float_0.0  ALL: f\x060
+D33.reload_5e-324  ALL: true
+D37.str_default_literal
+    1.8.1, 1.8.7: "\x07ab
+    1.9.2, 1.9.3: I"\x07ab\x06:\x06EF
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: I"\x07ab\x06:\x06ET
+D37.str_forced_utf8
+    1.8.1, 1.8.7: "\x07ab
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I"\x07ab\x06:\x06ET
+D38.sym_ascii  ALL: :\x08abc
+D38.sym_nonascii_utf8
+    1.8.1, 1.8.7: :\x07\xc3\xa9
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I:\x07\xc3\xa9\x06:\x06ET
+D38.sym_binary
+    1.8.1, 1.8.7, 2.7.8, 3.3.14, 3.4.13, 4.0.10: :\x07\xff\xfe
+    1.9.2, 1.9.3: I:\x07\xff\xfe\x00
+D39.regexp
+    1.8.1, 1.8.7: /\x07ab\x00
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x07ab\x00\x06:\x06EF
+D39.regexp_mix
+    1.8.1, 1.8.7: /\x07ab\x07
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x07ab\x07\x06:\x06EF
+D39.regexp_n
+    1.8.1, 1.8.7: /\x07ab\x10
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x07ab \x06:\x06EF
+D39.regexp_utf8
+    1.8.1, 1.8.7: /\x07\xc3\xa9\x00
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x07\xc3\xa9\x10\x06:\x06ET
+D40.udump_utf8
+    1.8.1, 1.8.7: u:\x07Ud\x07\xc3\xa9
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Iu:\x07Ud\x07\xc3\xa9\x06:\x06ET
+D40.udump_binary  ALL: u:\x07Ud\x06\xff
+D40.subclass
+    1.8.1, 1.8.7: C:\x09Str2"\x06x
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: IC:\x09Str2"\x06x\x06:\x06ET
+D41.string_ivars
+    1.8.1, 1.8.7: I"\x06x\x07:\x07@ai\x07:\x07@zi\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I"\x06x\x08:\x06ET:\x07@zi\x06:\x07@ai\x07
+D42.shared_string
+    1.8.1, 1.8.7: [\x07"\x06x@\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x07I"\x06x\x06:\x06ET@\x06
+D43.time_epoch_utc
+    1.8.1: u:\x09Time\x0d \x80\x11\x80\x00\x00\x00\x00
+    1.8.7, 1.9.2, 1.9.3: u:\x09Time\x0d \x80\x11\xc0\x00\x00\x00\x00
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: Iu:\x09Time\x0d \x80\x11\xc0\x00\x00\x00\x00\x06:\x09zoneI"\x08UTC\x06:\x06EF
+D43.time_utc_usec
+    1.8.1: u:\x09Time\x0dC\x00\x19\x80\xf5[Z\x10
+    1.8.7, 1.9.2, 1.9.3: u:\x09Time\x0dC\x00\x19\xc0\xf5[Z\x10
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: Iu:\x09Time\x0dC\x00\x19\xc0\xf5[Z\x10\x06:\x09zoneI"\x08UTC\x06:\x06EF
+D43.time_local
+    1.8.1, 1.8.7: u:\x09Time\x0dC\x00\x19\x80\x00\x00P\x10
+    1.9.2, 1.9.3: Iu:\x09Time\x0dC\x00\x19\x80\x00\x00P\x10\x06:\x0boffseti\x00
+    2.7.8: Iu:\x09Time\x0dC\x00\x19\x80\x00\x00P\x10\x07:\x09zoneI"\x08UTC\x06:\x06EF:\x0boffseti\x00
+    3.3.14, 3.4.13, 4.0.10: Iu:\x09Time\x0dC\x00\x19\x80\x00\x00P\x10\x07:\x0boffseti\x00:\x09zoneI"\x08UTC\x06:\x06EF
+D43.time_offset
+    1.8.1: !ArgumentError: wrong number of arguments(7 for 0)
+    1.8.7: !ArgumentError: wrong number of arguments (7 for 0)
+    1.9.2, 1.9.3: Iu:\x09Time\x0d2\x00\x19\x80\x00\x00P\x10\x06:\x0boffseti\x02\x90~
+    2.7.8: Iu:\x09Time\x0d2\x00\x19\x80\x00\x00P\x10\x07:\x09zone0:\x0boffseti\x02\x90~
+    3.3.14, 3.4.13, 4.0.10: Iu:\x09Time\x0d2\x00\x19\x80\x00\x00P\x10\x07:\x0boffseti\x02\x90~:\x09zone0
+D43.time_nsec
+    1.8.1, 1.8.7: !NoMethodError: undefined method `Rational' for main:Object
+    1.9.2, 1.9.3: Iu:\x09Time\x0d \x80\x11\xc0\x15\x16\x05\x00\x08:\x0dnano_numi\x02\xe8\x03:\x0dnano_deni\x08:\x0dsubmicro"\x0730
+    2.7.8: Iu:\x09Time\x0d \x80\x11\xc0\x15\x16\x05\x00\x09:\x09zoneI"\x08UTC\x06:\x06EF:\x0dnano_numi\x02\xe8\x03:\x0dnano_deni\x08:\x0dsubmicro"\x0730
+    3.3.14, 3.4.13, 4.0.10: Iu:\x09Time\x0d \x80\x11\xc0\x15\x16\x05\x00\x09:\x0dnano_numi\x02\xe8\x03:\x0dnano_deni\x08:\x0dsubmicro"\x0730:\x09zoneI"\x08UTC\x06:\x06EF
+D44.range
+    1.8.1: o:\x0aRange\x08:\x09exclF:\x08endi\x0a:\x0abegini\x06
+    1.8.7: o:\x0aRange\x08:\x08endi\x0a:\x0abegini\x06:\x09exclF
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x0aRange\x08:\x09exclF:\x0abegini\x06:\x08endi\x0a
+D45.ivars_abcd
+    1.8.1: o:\x0aPlain\x09:\x07@ci\x06:\x07@bi\x06:\x07@ai\x06:\x07@di\x06
+    1.8.7: o:\x0aPlain\x09:\x07@ci\x06:\x07@ai\x06:\x07@bi\x06:\x07@di\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x0aPlain\x09:\x07@ai\x06:\x07@bi\x06:\x07@ci\x06:\x07@di\x06
+D45.ivars_zyx_long
+    1.8.1, 1.8.7: o:\x0aPlain\x0a:\x0b@alphai\x06:\x0a@namei\x06:\x0a@zetai\x06:\x08@idi\x06:\x09@midi\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x0aPlain\x0a:\x0a@zetai\x06:\x0b@alphai\x06:\x09@midi\x06:\x08@idi\x06:\x0a@namei\x06
+D46.exception
+    1.8.1: o:\x11RuntimeError\x07:\x07bt0:\x09mesg"\x06m
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x11RuntimeError\x07:\x09mesg"\x06m:\x07bt0
+D46.exception_ivar
+    1.8.1: o:\x11RuntimeError\x08:\x07bt0:\x07@xi\x06:\x09mesg"\x06m
+    1.8.7: o:\x11RuntimeError\x08:\x07@xi\x06:\x09mesg"\x06m:\x07bt0
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x11RuntimeError\x08:\x09mesg"\x06m:\x07bt0:\x07@xi\x06
+D46.exception_raised
+    1.8.1: bt,mesg
+    1.8.7, 1.9.2, 1.9.3: mesg,bt
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: mesg,bt,bt_locations
+D46.exception_cause
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: no cause ivar
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: has cause ivar
+D46.name_error
+    1.8.1: o:\x0eNameError\x08:\x07bt0:\x09mesg"\x06m:\x09name:\x08foo
+    1.8.7: o:\x0eNameError\x08:\x09mesg"\x06m:\x09name:\x08foo:\x07bt0
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x0eNameError\x08:\x09mesg"\x06m:\x07bt0:\x09name:\x08foo
+D47.identity_hash
+    1.8.1, 1.8.7: !NoMethodError: undefined method `compare_by_identity' for {}:Hash
+    1.9.2, 1.9.3, 2.7.8: {\x00
+    3.3.14, 3.4.13, 4.0.10: C:\x09Hash{\x00
+D48.set
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: o:\x08Set\x06:\x0a@hash{\x06i\x06T
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x08Set\x06:\x0a@hash}\x06i\x06TF
+D48.set_empty
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: o:\x08Set\x06:\x0a@hash{\x00
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x08Set\x06:\x0a@hash}\x00F
+D49.struct  ALL: S:\x07St\x07:\x06ai\x06:\x06bi\x07
+D49.struct_ivar  ALL: IS:\x07St\x07:\x06ai\x06:\x06bi\x07\x06:\x07@xi\x08
+D50.data
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: no Data.define
+    3.3.14, 3.4.13, 4.0.10: S:\x07Dt\x06:\x06ai\x06
+D50.anon_struct  ALL: !TypeError: can't dump anonymous class #<Class:0x?>
+D50.anon_class_instance  ALL: !TypeError: can't dump anonymous class #<Class:0x?>
+D50.anon_class  ALL: !TypeError: can't dump anonymous class #<Class:0x?>
+D50.anon_module_extend  ALL: !TypeError: can't dump anonymous class #<Module:0x?>
+D50.singleton  ALL: !TypeError: singleton can't be dumped
+D51.rational_builtin?
+    1.8.1, 1.8.7: !NoMethodError: undefined method `Rational' for main:Object
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: U:\x0dRational[\x07i\x08i\x09
+D51.complex_builtin?
+    1.8.1, 1.8.7: !NoMethodError: undefined method `Complex' for main:Object
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: U:\x0cComplex[\x07i\x06i\x07
+D52.proc
+    1.8.1, 1.8.7, 1.9.2: !TypeError: no marshal_dump is defined for class Proc
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: no _dump_data is defined for class Proc
+D52.method
+    1.8.1, 1.8.7, 1.9.2: !TypeError: no marshal_dump is defined for class Method
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: no _dump_data is defined for class Method
+D52.io  ALL: !TypeError: can't dump IO
+D52.default_proc
+    1.8.1: !TypeError: cannot dump hash with default proc
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: can't dump hash with default proc
+D53.class_ref
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: c\x08R\xc3\xa9
+    3.3.14, 3.4.13, 4.0.10: Ic\x08R\xc3\xa9\x06:\x06ET
+D53.module_ref
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: m\x08M\xc3\xa9
+    3.3.14, 3.4.13, 4.0.10: Im\x08M\xc3\xa9\x06:\x06ET
+D53.object
+    1.8.1, 1.8.7: o:\x08R\xc3\xa9\x00
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: oI:\x08R\xc3\xa9\x06:\x06ET\x00
+D53.ivar_name
+    1.8.1, 1.8.7: o:\x0aPlain\x06:\x08@\xc3\xa9i\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: o:\x0aPlain\x06I:\x08@\xc3\xa9\x06:\x06ETi\x06
+D53.own_reload_class
+    1.8.1, 1.8.7, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !ArgumentError: undefined class/module R\xc3\xa9
+    2.7.8: !ArgumentError: undefined class/module "R\x5cxC3\x5cxA9"
+D53.own_reload_object  ALL: ok
+D53.own_reload_binsym
+    1.8.1, 1.8.7, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ok
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+D54.hash_order
+    1.8.1: {\x0b:\x06zi\x06a,i\x06b,i\x06c,i\x06i\x07i\x06i\x0fi\x06
+    1.8.7: {\x0bc,i\x06a,i\x06b,i\x06:\x06zi\x06i\x07i\x06i\x0fi\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: {\x0bb,i\x06a,i\x06c,i\x06:\x06zi\x06i\x0fi\x06i\x07i\x06
+D55.ruby2_keywords_hash
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: no ruby2_keywords
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: I{\x06:\x06ai\x06\x06:\x06KT
+D56.encoding_object
+    1.8.1, 1.8.7: !NameError: uninitialized constant Encoding
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Iu:\x0dEncoding\x0aUTF-8\x06:\x06EF
+D57.object_class_instance_float_ivar
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: If\x081.5\x06:\x07@ai\x06
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Float: 1.5
+X01.zero_ivars_on_nil  ALL: ok NilClass
+X02.extend_true  ALL: ok TrueClass
+X02.extend_false  ALL: ok FalseClass
+X02.extend_symbol  ALL: !TypeError: can't define singleton
+X02.extend_bignum
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: ok Bignum
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: can't define singleton
+X08.zero_ivars_on_class
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: Class Inked ivars=[]
+    2.7.8: !TypeError: can't override instance variable of class `Inked'
+X08.zero_ivars_on_old_module
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Module Ink ivars=[]
+    2.7.8, 3.3.14: !TypeError: can't override instance variable of class/module `Ink'
+    3.4.13, 4.0.10: !TypeError: can't override instance variable of class/module 'Ink'
+X08.E_on_old_module
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Module Ink ivars=[]
+    2.7.8, 3.3.14: !TypeError: can't override instance variable of class/module `Ink'
+    3.4.13, 4.0.10: !TypeError: can't override instance variable of class/module 'Ink'
+X08.ivar_on_class
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Class Inked ivars=[@a]
+    2.7.8, 3.3.14: !TypeError: can't override instance variable of class `Inked'
+    3.4.13, 4.0.10: !TypeError: can't override instance variable of class 'Inked'
+X08.ivar_on_module
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Module Ink ivars=[@a]
+    2.7.8, 3.3.14: !TypeError: can't override instance variable of module `Ink'
+    3.4.13, 4.0.10: !TypeError: can't override instance variable of module 'Ink'
+X08.ivar_on_old_module
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Module Ink ivars=[@a]
+    2.7.8, 3.3.14: !TypeError: can't override instance variable of class/module `Ink'
+    3.4.13, 4.0.10: !TypeError: can't override instance variable of class/module 'Ink'
+X08.E_then_ivar_on_class
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Class Inked ivars=[@a]
+    2.7.8, 3.3.14: !TypeError: can't override instance variable of class `Inked'
+    3.4.13, 4.0.10: !TypeError: can't override instance variable of class 'Inked'
+X08.ivar_then_E_on_class
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Class Inked ivars=[@a]
+    2.7.8, 3.3.14: !TypeError: can't override instance variable of class `Inked'
+    3.4.13, 4.0.10: !TypeError: can't override instance variable of class 'Inked'
+X09.E_on_array
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Array [] ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: [] is not enc_capable
+X09.E_on_hash
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Hash {} ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: {} is not enc_capable
+X09.E_on_object
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Plain #<Plain:0x?> ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: #<Plain:0x?> is not enc_capable
+X09.E_on_struct
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: St #<struct St a=nil, b=nil> ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: #<struct St a=nil, b=nil> is not enc_capable
+X09.encoding_on_array
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Array [] ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: [] is not enc_capable
+X10.K_on_array
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Array [] ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: ruby2_keywords flag is given but [] is not a Hash
+X10.K_on_object
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Plain #<Plain:0x?> ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: ruby2_keywords flag is given but #<Plain:0x?> is not a Hash
+X10.K_true_on_hash
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: flag=n/a ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: flag=true ivars=[]
+X10.K_false_on_hash
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: flag=n/a ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: flag=true ivars=[]
+X11.E_int
+    1.8.1, 1.8.7: - ivars=[]
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ASCII-8BIT ivars=[]
+X11.E_nil
+    1.8.1, 1.8.7: - ivars=[]
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ASCII-8BIT ivars=[]
+X11.name_lower
+    1.8.1, 1.8.7: - ivars=[]
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: UTF-8 ivars=[]
+X11.name_binary
+    1.8.1, 1.8.7: - ivars=[]
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ASCII-8BIT ivars=[]
+X11.name_int
+    1.8.1, 1.8.7: - ivars=[]
+    1.9.2, 1.9.3: !TypeError: can't convert Fixnum into String
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: no implicit conversion of Integer into String
+X11.E_twice
+    1.8.1, 1.8.7: - ivars=[]
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: US-ASCII ivars=[]
+X12.sym_broken_utf8
+    1.8.1, 1.8.7: ok -
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+    2.7.8: !EncodingError: invalid symbol in encoding UTF-8 :"\x5cxFF\x5cxFE"
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: invalid byte sequence in UTF-8: "\x5cxFF\x5cxFE"
+X12.sym_broken_usascii
+    1.8.1, 1.8.7: ok -
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+    2.7.8: ok US-ASCII
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: invalid byte sequence in US-ASCII: "\x5cxFF\x5cxFE"
+X13.sym_empty  ALL: len=0
+X13.sym_with_nul
+    1.8.1, 1.8.7: len=1
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: len=3
+X13.ivarname_without_at  ALL: Plain #<Plain:0x?> ivars=[]
+X13.ivarname_empty  ALL: Plain #<Plain:0x?> ivars=[]
+X14.E_on_symlink
+    1.8.1, 1.8.7: Array [:q, :q] ivars=[]
+    1.9.2, 1.9.3: !ArgumentError: cannot set encoding
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Symbol: :q
+X14.ivar_on_symlink
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: Array [:q, :q] ivars=[]
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Symbol: :q
+X15.double_I  ALL: String "a" ivars=[@a,@b]
+X15.I_on_link  ALL: true [@a]
+X16.struct_fewer
+    1.8.1, 1.8.7: St #<struct St a=1, b=nil> ivars=[]
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: struct St not compatible (struct size differs)
+X16.struct_more
+    1.8.1, 1.8.7: !ArgumentError: struct size differs
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: struct St not compatible (struct size differs)
+X16.struct_reordered  ALL: !TypeError: struct St not compatible (:b for :a)
+X17.e_with_same_class
+    1.8.1, 1.8.7: !ArgumentError: Plain does not refer module
+    1.9.2, 1.9.3: !ArgumentError: Plain does not refer to module
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: Plain #<Plain:0x?> ivars=[]
+X17.e_module_then_class
+    1.8.1, 1.8.7: !ArgumentError: Plain does not refer module
+    1.9.2, 1.9.3: !ArgumentError: Plain does not refer to module
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: ok ext=true
+X17.e_with_other_class
+    1.8.1, 1.8.7: !ArgumentError: String does not refer module
+    1.9.2, 1.9.3: !ArgumentError: String does not refer to module
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !ArgumentError: prepended class String differs from class Plain
+X17.e_class_on_string
+    1.8.1, 1.8.7: !ArgumentError: String does not refer module
+    1.9.2, 1.9.3: !ArgumentError: String does not refer to module
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: String "a" ivars=[]
+X18.regexp_escapes_no_encoding
+    1.8.1, 1.8.7: a\x5cqb\x5c\x5cqc\x5cyd
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: aqb\x5c\x5cqcyd
+X18.regexp_escapes_with_E  ALL: a\x5cqb\x5c\x5cqc\x5cyd
+X18.regexp_subclass_with_E
+    1.8.1, 1.8.7: a\x5cqb\x5c\x5cqc\x5cyd
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: aqb\x5c\x5cqcyd
+X19.regexp_ivar
+    1.8.1, 1.8.7, 3.3.14, 3.4.13, 4.0.10: Regexp /a/ ivars=[@a]
+    1.9.2, 1.9.3, 2.7.8: Regexp /a/ ivars=[]
+X19.regexp_subclass_ivar  ALL: Rx /a/ ivars=[@a]
+X20.userdef_ivar_target  ALL: obj=[@s] data=[@a]
+X20.userdef_link_order  ALL: @1=String @2=Ud
+X21.userdef_links_itself  ALL: !ArgumentError: dump format error (unlinked)
+X22.usermarshal_extended  ALL: during_load=true after=true
+X22.usermarshal_with_I  ALL: [@a]
+X22.usermarshal_data_ivars
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: []
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: [@a]
+X23.data_on_plain_class  ALL: !ArgumentError: dump format error
+X23.data_on_Dir  ALL: ok Dir ivars=[@got]
+X24.uclass_wrong_kind  ALL: !ArgumentError: dump format error (user class)
+X24.uclass_unrelated  ALL: !ArgumentError: dump format error (user class)
+X24.uclass_base  ALL: String "a" ivars=[]
+X24.uclass_nil  ALL: !ArgumentError: dump format error (user class)
+X25.self_array  ALL: true
+X25.self_hash  ALL: true
+X25.self_hash_default  ALL: true
+X25.self_struct  ALL: true
+X25.self_object  ALL: true
+X25.self_usermarshal  ALL: Um2
+X26.duplicate_keys  ALL: {1=>2}
+X27.o_names_struct  ALL: !ArgumentError: dump format error
+X27.o_names_string  ALL: !ArgumentError: dump format error
+X27.S_names_plain
+    1.8.1, 1.8.7: !TypeError: uninitialized struct
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: class Plain not a struct
+X27.u_without_load
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14: !TypeError: class Plain needs to have method `_load'
+    3.4.13, 4.0.10: !TypeError: class Plain needs to have method '_load'
+X27.U_without_load
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14: !TypeError: instance of Plain needs to have method `marshal_load'
+    3.4.13, 4.0.10: !TypeError: instance of Plain needs to have method 'marshal_load'
+X27.unknown_tag  ALL: !ArgumentError: dump format error(0x?)
+X28.struct_nonascii_member_bare
+    1.8.1, 1.8.7: Mem #<struct Mem \xc3\xa9=1> ivars=[]
+    1.9.2, 1.9.3: !EncodingError: invalid encoding symbol
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError: struct Mem not compatible (:\xc3\xa9 for :\xc3\xa9)
+X28.struct_nonascii_member_tagged
+    1.8.1, 1.8.7: !ArgumentError: marshal data too short
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Mem #<struct Mem \xc3\xa9=1> ivars=[]
+X29.identity_subclass
+    1.8.1, 1.8.7: H2 identity=no such method
+    1.9.2, 1.9.3, 2.7.8: H2 identity=false
+    3.3.14, 3.4.13, 4.0.10: H2 identity=true
+D60.userdef_link_numbering
+    1.8.1, 1.8.7: [\x08Iu:\x07Ud\x06x\x06:\x07@a"\x06y@\x07@\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x08Iu:\x07Ud\x06x\x06:\x07@a"\x06y@\x06@\x07
+D60.own_reload
+    1.8.1, 1.8.7: Ud,Ud,String
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Ud,String,Ud
+D61.udump_object_ivar  ALL: Iu:\x0aUdArr\x06x\x06:\x07@oi\x06
+D61.udump_string_ivar  ALL: Iu:\x0aUdArr\x06x\x06:\x07@si\x07
+D61.udump_both_ivars
+    1.8.1, 1.8.7: Iu:\x0aUdArr\x06x\x06:\x07@oi\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Iu:\x0aUdArr\x06x\x06:\x07@si\x07
+D62.time_with_ivar
+    1.8.1: Iu:\x09Time\x0d \x00\x19\x80\x00\x00\x00\x00\x06:\x07@ai\x06
+    1.8.7, 1.9.2, 1.9.3: Iu:\x09Time\x0d \x00\x19\xc0\x00\x00\x00\x00\x06:\x07@ai\x06
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: Iu:\x09Time\x0d \x00\x19\xc0\x00\x00\x00\x00\x07:\x07@ai\x06:\x09zoneI"\x08UTC\x06:\x06EF
+D63.usermarshal_object_ivar  ALL: U:\x07Umi\x06
+D63.usermarshal_array  ALL: U:\x09UArri\x06
+D63.usermarshal_array_ivar
+    1.8.1, 1.8.7: IU:\x09UArri\x06\x00
+    1.9.2, 1.9.3: IU:\x09UArri\x06\x06:\x07@ai\x06
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: U:\x09UArri\x06
+D63.usermarshal_string
+    1.8.1, 1.8.7, 2.7.8, 3.3.14, 3.4.13, 4.0.10: U:\x09UStri\x06
+    1.9.2, 1.9.3: IU:\x09UStri\x06\x06:\x06ET
+D64.usermarshal_extended
+    1.8.1: e:\x08ExtU:\x07Umi\x06
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: U:\x07Umi\x06
+D64.userdef_extended
+    1.8.1: e:\x08Extu:\x07Ud\x06x
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: u:\x07Ud\x06x
+D64.subclass_extended_ivar
+    1.8.1, 1.8.7: Ie:\x08ExtC:\x09Str2"\x06x\x06:\x07@ai\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: Ie:\x08ExtC:\x09Str2"\x06x\x07:\x06ET:\x07@ai\x06
+D64.extend_two  ALL: e:\x09Ext2e:\x08Exto:\x0aPlain\x00
+D65.prepended_singleton
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NoMethodError: undefined method `prepend' for #<Class:#<Plain:0x?>>
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: e:\x08Exte:\x0aPlaino;\x06\x00
+D65.prepend_after_extend
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NoMethodError: undefined method `prepend' for #<Class:#<Plain:0x?>>
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: e:\x08Exte:\x0aPlaine:\x09Ext2o;\x06\x00
+D66.singleton_with_ivar  ALL: !TypeError: singleton can't be dumped
+D66.empty_singleton  ALL: o:\x0aPlain\x00
+D68.identity_default
+    1.8.1, 1.8.7: !NoMethodError: undefined method `compare_by_identity' for {}:Hash
+    1.9.2, 1.9.3, 2.7.8: }\x00i\x0c
+    3.3.14, 3.4.13, 4.0.10: C:\x09Hash}\x00i\x0c
+D68.identity_subclass
+    1.8.1, 1.8.7: !NoMethodError: undefined method `compare_by_identity' for {}:H2
+    1.9.2, 1.9.3, 2.7.8: C:\x07H2{\x00
+    3.3.14, 3.4.13, 4.0.10: C:\x07H2C:\x09Hash{\x00
+D68.subclass_default  ALL: C:\x07H2}\x00i\x0c
+D69.regexp_ivar
+    1.8.1, 1.8.7: I/\x06a\x00\x06:\x07@ai\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x06a\x00\x07:\x06EF:\x07@ai\x06
+D69.regexp_subclass
+    1.8.1, 1.8.7: C:\x07Rx/\x06a\x00
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: IC:\x07Rx/\x06a\x00\x06:\x06EF
+D69.regexp_binary_n
+    1.8.1, 1.8.7: /\x06\xff\x10
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: /\x06\xff0
+D69.regexp_kcodes
+    1.8.1, 1.8.7: /\x06a  /\x06a0 /\x06a@
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x06a\x10\x06:\x0dencoding"\x0bEUC-JP I/\x06a\x10\x06:\x0dencoding"\x10Windows-31J I/\x06a\x10\x06:\x06ET
+D69.regexp_nonascii_kcodes
+    1.8.1, 1.8.7: /\x07\xa4\xa2  /\x07\x82\xa00 /\x07\xc3\xa9@
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x07\xa4\xa2\x10\x06:\x0dencoding"\x0bEUC-JP I/\x07\x82\xa0\x10\x06:\x0dencoding"\x10Windows-31J I/\x07\xc3\xa9\x10\x06:\x06ET
+D70.marshal_dump_same_class
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !SystemStackError: stack level too deep
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !RuntimeError: SameClass#marshal_dump returned same class instance
+D70.udump_non_string  ALL: !TypeError: _dump() must return string
+D70.udump_recursive
+    1.8.1, 1.8.7: Iu:\x0eRecursive\x06x\x06:\x07@a@\x00
+    1.9.2, 1.9.3, 2.7.8: !SystemStackError: stack level too deep
+    3.3.14, 3.4.13, 4.0.10: !RuntimeError: can't dump recursive object using _dump()
+D71.self_array  ALL: [\x06@\x00
+D71.self_hash  ALL: {\x06i\x06@\x00
+D71.self_object  ALL: o:\x0aPlain\x06:\x07@a@\x00
+D71.self_struct  ALL: S:\x07St\x07:\x06a@\x00:\x06b0
+D72.data_Dir  ALL: d:\x08Dir"\x06x
+D73.sym_empty
+    1.8.1, 1.8.7: !ArgumentError: interning empty string
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: :\x00
+D73.sym_with_nul
+    1.8.1, 1.8.7: !ArgumentError: symbol string may not contain `\x5c0'
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: :\x08a\x00b
+D74.nonascii_struct
+    1.8.1, 1.8.7: S:\x09N\xc3\xa9s\x06:\x06ai\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: SI:\x09N\xc3\xa9s\x06:\x06ET\x06:\x06ai\x06
+D74.nonascii_subclass
+    1.8.1, 1.8.7: C:\x09N\xc3\xa9h"\x06x
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: CI:\x09N\xc3\xa9h\x06:\x06ET"\x06x
+D74.nonascii_extend
+    1.8.1, 1.8.7: e:\x09N\xc3\xa9mo:\x0aPlain\x00
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: eI:\x09N\xc3\xa9m\x06:\x06ETo:\x0aPlain\x00
+D74.nonascii_usermarshal
+    1.8.1, 1.8.7: U:\x09N\xc3\xa9ui\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: UI:\x09N\xc3\xa9u\x06:\x06ETi\x06
+D74.nonascii_member
+    1.8.1, 1.8.7: S:\x08Mem\x06:\x07\xc3\xa9i\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: S:\x08Mem\x06I:\x07\xc3\xa9\x06:\x06ETi\x06
+D74.nonascii_member_reload  ALL: ok
+D75.float_0.001
+    1.8.1, 1.8.7, 1.9.2: f\x0d0.001\x00\xa9\xfc
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0a0.001
+D75.float_0.0001
+    1.8.1, 1.8.7, 1.9.2: f\x0e0.0001\x00C-
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0b0.0001
+D75.float_1.0000000000000001e-05
+    1.8.1, 1.8.7, 1.9.2: f\x1e1.0000000000000001e-05\x00h\xf1
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x091e-5
+D75.float_0.00012344999999999999
+    1.8.1, 1.8.7, 1.9.2: f\x1e0.00012344999999999999\x00\xdch
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0f0.00012345
+D75.float_10
+    1.8.1, 1.8.7, 1.9.2: f\x0710
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x081e1
+D75.float_12.5  ALL: f\x0912.5
+D75.float_1200
+    1.8.1, 1.8.7, 1.9.2: f\x091200
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0a1.2e3
+D75.float_1000000000000000
+    1.8.1, 1.8.7, 1.9.2: f\x151000000000000000
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x091e15
+D75.float_1500000000000000
+    1.8.1, 1.8.7, 1.9.2: f\x151500000000000000
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x0b1.5e15
+D75.float_1e+21
+    1.8.1, 1.8.7, 1.9.2: f\x0d1e+21\x00\xefP
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x091e21
+D75.float_1e+22
+    1.8.1, 1.8.7, 1.9.2: f\x0d1e+22\x00\xd5\x92
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x091e22
+D75.float_-100
+    1.8.1, 1.8.7, 1.9.2: f\x09-100
+    1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: f\x09-1e2
+D76.removed_ivar_string  ALL: "\x06x
+D76.removed_ivar_array  ALL: [\x00
+D76.removed_ivar_hash  ALL: {\x00
+D76.removed_ivar_regexp
+    1.8.1, 1.8.7: /\x06a\x00
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I/\x06a\x00\x06:\x06EF
+D76.removed_ivar_float
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: f\x081.5
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Float: 1.5
+D76.removed_ivar_udump_data  ALL: u:\x10RemovedIvar\x06x
+D76.removed_ivar_usermarshal_array  ALL: U:\x09UArri\x06
+D58.ivar_on_nil
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: [\x0700
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen NilClass: nil
+D58.ivar_on_true
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: [\x06T
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen TrueClass: true
+D58.ivar_on_fixnum
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: [\x07i\x0ci\x0c
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Integer: 7
+D59.ivar_on_symbol
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: [\x07:\x07qq;\x00
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Symbol: :qq
+D59.ivar_on_bignum
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: [\x07Il+\x0a\x00\x00\x00\x00\x00\x00\x00\x00@\x00\x06:\x07@ai\x06@\x06
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !FrozenError: can't modify frozen Integer: 1180591620717411303424
+D59.ivar_on_class  ALL: c\x0aFresh
+D51.load_U_rational
+    1.8.1, 1.8.7: !TypeError: instance of Rational needs to have method `marshal_load'
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: (3/4)
+D51.rational_stdlib
+    1.8.1, 1.8.7: o:\x0dRational\x07:\x0f@numeratori\x08:\x11@denominatori\x09
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: <no output>
+D51.complex_stdlib
+    1.8.1, 1.8.7: o:\x0cComplex\x07:\x0b@imagei\x07:\x0a@reali\x06
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: <no output>
+D37.str_usascii
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I"\x07ab\x06:\x06EF
+D37.str_binary
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: "\x07ab
+D37.str_sjis
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I"\x07ab\x06:\x0dencoding"\x0eShift_JIS
+D37.binary_name
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: ASCII-8BIT
+D38.sym_sjis
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I:\x07\x83A\x06:\x0dencoding"\x0eShift_JIS
+D67.encoding_name_twice
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x07I"\x06a\x06:\x0dencoding"\x0eShift_JISI"\x06b\x06;\x00@\x07
+D67.link_after_encoding_name
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: [\x08I"\x06a\x06:\x0dencoding"\x0eShift_JIS"\x06z@\x08
+D67.utf16le_string
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I"\x07a\x00\x06:\x0dencoding"\x0dUTF-16LE
+D67.utf16le_symbol
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: I:\x07a\x00\x06:\x0dencoding"\x0dUTF-16LE
+D77.sjis_class_then_link
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3, 2.7.8: [\x08c\x08A\x82\xa0"\x06z@\x07
+    3.3.14, 3.4.13, 4.0.10: [\x08Ic\x08A\x82\xa0\x06:\x0dencoding"\x0eShift_JIS"\x06z@\x08
+D77.sjis_class_twice
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3: !ArgumentError: undefined class/module A\x82\xa0
+    2.7.8: !ArgumentError: undefined class/module "A\x5cx82\x5cxA0"
+    3.3.14, 3.4.13, 4.0.10: class,"Shift_JIS"
+D77.sjis_class_then_string
+    1.8.1, 1.8.7: <no output>
+    1.9.2, 1.9.3: !ArgumentError: undefined class/module A\x82\xa0
+    2.7.8: !ArgumentError: undefined class/module "A\x5cx82\x5cxA0"
+    3.3.14, 3.4.13, 4.0.10: !TypeError: no implicit conversion of Class into String
+
+== Which objects can be dumped (classes.rb)
+D78.Exception  ALL: dumps o
+D78.StandardError  ALL: dumps o
+D78.Interrupt  ALL: dumps o
+D78.SystemExit  ALL: dumps o
+D78.NameError  ALL: dumps o
+D78.NoMethodError  ALL: dumps o
+D78.StopIteration
+    1.8.1: !NameError
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.KeyError
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.FrozenError
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NameError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.SyntaxError  ALL: dumps o
+D78.LoadError  ALL: dumps o
+D78.EncodingError
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.Encoding::UndefinedConversionError
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.Encoding::InvalidByteSequenceError
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.LocalJumpError  ALL: dumps o
+D78.NoMemoryError  ALL: dumps o
+D78.SystemStackError  ALL: dumps o
+D78.ThreadError  ALL: dumps o
+D78.FiberError
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.ClosedQueueError
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NameError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.ZeroDivisionError  ALL: dumps o
+D78.FloatDomainError  ALL: dumps o
+D78.EOFError  ALL: dumps o
+D78.NoMatchingPatternKeyError
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: !NameError
+    3.3.14, 3.4.13, 4.0.10: dumps o
+D78.signal_exception  ALL: dumps o
+D78.errno  ALL: dumps o
+D78.uncaught_throw
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NameError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.range_endless
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !SyntaxError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.range_beginless
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !SyntaxError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.enumerator
+    1.8.1: !LocalJumpError
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.enumerator_new
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.enumerator_lazy
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NoMethodError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.arithmetic_sequence
+    1.8.1: !LocalJumpError
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.proc  ALL: !TypeError
+D78.unbound_method  ALL: !TypeError
+D78.binding  ALL: !TypeError
+D78.file_stat  ALL: !TypeError
+D78.thread  ALL: !TypeError
+D78.thread_group  ALL: !TypeError
+D78.mutex
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.queue
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NameError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.condition_variable
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NameError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.match_data  ALL: !TypeError
+D78.fiber
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.weak_map
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NameError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.ractor
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: !NameError
+    3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.process_times  ALL: dumps S
+D78.process_status  ALL: dumps o
+D78.env  ALL: !TypeError
+D78.argf  ALL: !TypeError
+D78.main
+    1.8.1: !NoMethodError
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.basic_object
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3: !NoMethodError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps o
+D78.random
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps U
+D78.encoding_converter
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.trace_point
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NameError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.backtrace_location
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !NoMethodError
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.instruction_sequence
+    1.8.1, 1.8.7: !NameError
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.monitor
+    1.8.1, 1.8.7: dumps o
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.sorted_set
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: dumps o
+    3.3.14, 3.4.13: !RuntimeError
+    4.0.10: !NameError
+D78.ostruct
+    1.8.1: dumps o
+    1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps U
+D78.date
+    1.8.1, 1.8.7: dumps u
+    1.9.2, 3.3.14, 3.4.13, 4.0.10: dumps U
+    1.9.3, 2.7.8: no library
+D78.datetime
+    1.8.1, 1.8.7: dumps u
+    1.9.2, 3.3.14, 3.4.13, 4.0.10: dumps U
+    1.9.3, 2.7.8: no library
+D78.bigdecimal
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: no library
+    3.3.14, 3.4.13, 4.0.10: dumps u
+D78.pathname
+    1.8.1, 1.8.7, 1.9.2, 3.3.14, 3.4.13, 4.0.10: dumps o
+    1.9.3, 2.7.8: no library
+D78.uri  ALL: dumps o
+D78.ipaddr
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: no library
+    3.3.14, 3.4.13, 4.0.10: dumps o
+D78.matrix  ALL: dumps o
+D78.vector  ALL: dumps o
+D78.stringio  ALL: !TypeError
+D78.string_scanner
+    1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8: no library
+    3.3.14, 3.4.13, 4.0.10: !TypeError
+D78.delegator  ALL: dumps U
+D78.singleton_instance
+    1.8.1, 1.8.7: dumps u
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: dumps I
+D78.logger  ALL: dumps o
+D78.digest
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: no library
+    2.7.8, 3.3.14, 3.4.13, 4.0.10: !TypeError
+
+== One process each (isolated.rb); depth limits depend on the build's stack size
+L06.huge_array
+    1.8.1: !NoMemoryError: negative allocation size (or too big)
+    1.8.7, 1.9.2, 1.9.3, 2.7.8: !ArgumentError: array size too big
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: marshaled data too big
+L06.huge_hash
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: !ArgumentError: marshal data too short
+    2.7.8: no answer in 60 s
+    3.3.14, 3.4.13, 4.0.10: !ArgumentError: marshaled data too big
+L06.huge_string  ALL: !ArgumentError: marshal data too short
+L12.depth_array_10000
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: ok
+    2.7.8: !SystemStackError: stack level too deep
+    3.3.14, 3.4.13, 4.0.10: the process died
+L12.depth_array_100000
+    1.8.1, 1.8.7: ok
+    1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: the process died
+    2.7.8: !SystemStackError: stack level too deep
+L12.limit_array
+    1.8.1: loads about 484450 levels; deeper: the process died
+    1.8.7: loads about 515699 levels; deeper: the process died
+    1.9.2, 1.9.3: loads about 36230 levels; deeper: the process died
+    2.7.8: loads about 7423 levels; deeper: !SystemStackError: stack level too deep
+    3.3.14: loads about 8644 levels; deeper: the process died
+    3.4.13: loads about 5714 levels; deeper: the process died
+    4.0.10: loads about 6691 levels; deeper: the process died
+L12.depth_hash_10000
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: ok
+    2.7.8: !SystemStackError: stack level too deep
+    3.3.14, 3.4.13, 4.0.10: the process died
+L12.depth_hash_100000
+    1.8.1, 1.8.7: ok
+    1.9.2, 1.9.3, 3.3.14, 3.4.13, 4.0.10: the process died
+    2.7.8: !SystemStackError: stack level too deep
+L12.limit_hash
+    1.8.1: loads about 484450 levels; deeper: the process died
+    1.8.7: loads about 515699 levels; deeper: the process died
+    1.9.2, 1.9.3: loads about 36230 levels; deeper: the process died
+    2.7.8: loads about 7423 levels; deeper: !SystemStackError: stack level too deep
+    3.3.14: loads about 8644 levels; deeper: the process died
+    3.4.13: loads about 5714 levels; deeper: the process died
+    4.0.10: loads about 6691 levels; deeper: the process died
+L12.depth_obj_10000
+    1.8.1, 1.8.7, 1.9.2, 1.9.3: ok
+    2.7.8: !SystemStackError: stack level too deep
+    3.3.14, 3.4.13, 4.0.10: the process died
+L12.depth_obj_100000
+    1.8.1, 1.9.2, 1.9.3, 2.7.8: !SystemStackError: stack level too deep
+    1.8.7: ok
+    3.3.14, 3.4.13, 4.0.10: the process died
+L12.limit_obj
+    1.8.1: loads about 38183 levels; deeper: !SystemStackError: stack level too deep
+    1.8.7: loads about 500075 levels; deeper: !SystemStackError: stack level too deep
+    1.9.2, 1.9.3: loads about 29395 levels; deeper: !SystemStackError: stack level too deep
+    2.7.8: loads about 5226 levels; deeper: !SystemStackError: stack level too deep
+    3.3.14: loads about 5226 levels; deeper: the process died
+    3.4.13: loads about 4128 levels; deeper: the process died
+    4.0.10: loads about 4372 levels; deeper: the process died
+D45.order_fresh
+    1.8.1: @d @c @b @a
+    1.8.7: @c @b @a @d
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: @a @b @c @d
+D45.order_after_other_symbols
+    1.8.1: @b @a @d @c
+    1.8.7: @a @d @c @b
+    1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10: @a @b @c @d
+
+== Float mantissa tails (float_tails.rb)
+D33.tails written by 1.8.1, read by 4.0.10: floats=100000 with_tail=90058 text_alone_differs_from_load=0
+D33.tails written by 1.8.7, read by 4.0.10: floats=100000 with_tail=99998 text_alone_differs_from_load=0
+D33.tails written by 1.9.2, read by 4.0.10: floats=100000 with_tail=99998 text_alone_differs_from_load=0
+D33.tails written by 1.9.3, read by 4.0.10: floats=100000 with_tail=0 text_alone_differs_from_load=0
+
+== Loading across versions (cross_dump.rb, cross_load.rb)
+float_max
+    loads as finf, was f1.7976931348623157e+308
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1
+float_denormal
+    loads as f0, was f4.9406564584124654e-324
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1
+time_utc
+    loads as Time(946782245,ns=678901000,off=0,utc=false), was Time(946782245,ns=678901000,off=0,utc=true)
+        written by 1.8.1 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10
+    !ArgumentError: time out of range
+        written by 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1
+userdef_ivar_links
+    loads as [Ud(78),Ud(78),79], was [Ud(78),79,Ud(78)]
+        written by 1.8.1, 1.8.7 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10
+sym_utf8
+    !EncodingError: invalid encoding symbol
+        written by 1.8.1, 1.8.7 -> read by 1.9.2, 1.9.3
+sym_binary
+    !EncodingError: invalid encoding symbol
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2, 1.9.3
+object_nonascii_class
+    !EncodingError: invalid encoding symbol
+        written by 1.8.1, 1.8.7 -> read by 1.9.2, 1.9.3
+    !ArgumentError: undefined class/module "R\xC3\xA9"
+        written by 1.8.1, 1.8.7 -> read by 2.7.8
+    !ArgumentError: undefined class/module R\xC3\xA9
+        written by 1.8.1, 1.8.7 -> read by 3.3.14, 3.4.13, 4.0.10
+    !ArgumentError: marshal data too short
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+ref_nonascii_class
+    !ArgumentError: undefined class/module Ré
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2, 1.9.3
+    !ArgumentError: undefined class/module "R\xC3\xA9"
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 2.7.8
+    !ArgumentError: undefined class/module R\xC3\xA9
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8 -> read by 3.3.14, 3.4.13, 4.0.10
+object_nonascii_ivar
+    !EncodingError: invalid encoding symbol
+        written by 1.8.1, 1.8.7 -> read by 1.9.2, 1.9.3
+    !ArgumentError: marshal data too short
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+rational_18lib
+    !ArgumentError: dump format error
+        written by 1.8.1, 1.8.7 -> read by 1.9.2, 1.9.3
+date
+    !TypeError: class Date needs to have method `_load'
+        written by 1.8.1, 1.8.7 -> read by 1.9.2
+    !ArgumentError: undefined class/module Date
+        written by 1.8.1, 1.8.7, 1.9.2, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.3, 2.7.8
+    loads as 44617465(), was 44617465(40616a64=Rational(4903091),406f66=0,407367=2299161)
+        written by 1.8.1, 1.8.7 -> read by 3.3.14, 3.4.13, 4.0.10
+    !TypeError: instance of Date needs to have method `marshal_load'
+        written by 1.9.2, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+    loads as 44617465(), was 44617465(405f5f63615f5f={},40616a64=Rational(4903091/2),406f66=0,407367=2299161)
+        written by 1.9.2 -> read by 3.3.14, 3.4.13, 4.0.10
+    loads as 44617465(405f5f63615f5f={},40616a64=0,406f66=2451546,407367=0), was 44617465()
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2
+datetime
+    !TypeError: class DateTime needs to have method `_load'
+        written by 1.8.1, 1.8.7 -> read by 1.9.2
+    !ArgumentError: undefined class/module DateTime
+        written by 1.8.1, 1.8.7, 1.9.2, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.3, 2.7.8
+    loads as 4461746554696d65(), was 4461746554696d65(40616a64=Rational(-65218279),406f66=0,407367=2299161)
+        written by 1.8.1, 1.8.7 -> read by 3.3.14, 3.4.13, 4.0.10
+    !TypeError: instance of DateTime needs to have method `marshal_load'
+        written by 1.9.2, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+    loads as 4461746554696d65(), was 4461746554696d65(405f5f63615f5f={},40616a64=Rational(42362708449/17280),406f66=0,407367=2299161)
+        written by 1.9.2 -> read by 3.3.14, 3.4.13, 4.0.10
+    loads as 4461746554696d65(405f5f63615f5f={},40616a64=0,406f66=2451546,407367=11045), was 4461746554696d65()
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2
+struct_nonascii_member
+    !EncodingError: invalid encoding symbol
+        written by 1.8.1, 1.8.7 -> read by 1.9.2, 1.9.3
+    !TypeError: struct Mem not compatible (:é for :é)
+        written by 1.8.1, 1.8.7 -> read by 2.7.8, 3.3.14, 3.4.13, 4.0.10
+    !ArgumentError: marshal data too short
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+regexp_ivar
+    loads as Re(61,0), was Re(61,0,4061=1)
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2, 1.9.3, 2.7.8
+regexp_subclass_escapes
+    loads as Re(617162,0), was Re(615c7162,0)
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10
+pathname
+    !ArgumentError: undefined class/module Pathname
+        written by 1.8.1, 1.8.7, 1.9.2, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.3, 2.7.8
+float_with_ivar
+    !FrozenError: can't modify frozen Float: 1.5
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3 -> read by 2.7.8, 3.3.14, 3.4.13, 4.0.10
+monitor
+    !ArgumentError: dump format error
+        written by 1.8.1, 1.8.7 -> read by 2.7.8, 3.3.14, 3.4.13, 4.0.10
+process_tms
+    loads as 50726f636573733a3a546d73struct(f1,f2,f3,f4), was 5374727563743a3a546d73struct(f1,f2,f3,f4)
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3 -> read by 2.7.8
+    !ArgumentError: undefined class/module Struct::Tms
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3 -> read by 3.3.14, 3.4.13, 4.0.10
+    !ArgumentError: undefined class/module Process::Tms
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3
+sorted_set
+    !RuntimeError: The `SortedSet` class has been extracted from the `set` libr
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8 -> read by 3.3.14, 3.4.13
+    !ArgumentError: undefined class/module SortedSet
+        written by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8 -> read by 4.0.10
+exc_StopIteration
+    !ArgumentError: undefined class/module StopIteration
+        written by 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1
+ostruct
+    !TypeError: instance of OpenStruct needs to have method `marshal_load'
+        written by 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1
+time_offset
+    loads as Time(946749845,ns=0,off=0,utc=false), was Time(946749845,ns=0,off=32400,utc=false)
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+time_nsec
+    !ArgumentError: time out of range
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1
+    loads as Time(0,ns=333333000,off=0,utc=true), was Time(0,ns=333333333,off=0,utc=true)
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.7
+hash_identity
+    loads as {1=>2}, was {1=>2} identity
+        written by 1.9.2, 1.9.3, 2.7.8 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8
+rational
+    !TypeError: instance of Rational needs to have method `marshal_load'
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+complex
+    !TypeError: instance of Complex needs to have method `marshal_load'
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+encoding_obj
+    !ArgumentError: undefined class/module Encoding
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+exc_KeyError
+    !ArgumentError: undefined class/module KeyError
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+exc_EncodingError
+    !ArgumentError: undefined class/module EncodingError
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+exc_Encoding_UndefinedConversionError
+    !ArgumentError: undefined class/module Encoding::
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+exc_Encoding_InvalidByteSequenceError
+    !ArgumentError: undefined class/module Encoding::
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+exc_FiberError
+    !ArgumentError: undefined class/module FiberError
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+random
+    !ArgumentError: undefined class/module Random
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+identity_subclass
+    loads as {1=>2}, was {1=>2} identity
+        written by 1.9.2, 1.9.3, 2.7.8 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8
+sym_nul
+    loads as :61, was :610062
+        written by 1.9.2, 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+float_1e300
+    loads as fnan, was f1.0000000000000001e+300
+        written by 1.9.3, 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1
+hash_kwflag
+    loads as {:61=>1}, was {:61=>1} kwflag
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+    loads as {:61/US-ASCII=>1}, was {:61/US-ASCII=>1} kwflag
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2, 1.9.3
+exc_FrozenError
+    !ArgumentError: undefined class/module FrozenError
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3
+exc_ClosedQueueError
+    !ArgumentError: undefined class/module ClosedQueueError
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3
+exc_uncaught_throw
+    !ArgumentError: undefined class/module UncaughtThrowError
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3
+uri
+    !ArgumentError: undefined class/module URI::RFC3986_Parser
+        written by 2.7.8, 3.3.14 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3
+prepended
+    !ArgumentError: Plain does not refer module
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7
+    !ArgumentError: Plain does not refer to module
+        written by 2.7.8, 3.3.14, 3.4.13, 4.0.10 -> read by 1.9.2, 1.9.3
+data
+    !ArgumentError: undefined class/module Dt
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8
+exc_NoMatchingPatternKeyError
+    !ArgumentError: undefined class/module NoMatchingPatternKeyError
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8
+bigdecimal
+    !ArgumentError: undefined class/module BigDecimal
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8
+ipaddr
+    !ArgumentError: undefined class/module IPAddr
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 1.8.1, 1.8.7, 1.9.2, 1.9.3
+    !LoadError: cannot load such file -- socket
+        written by 3.3.14, 3.4.13, 4.0.10 -> read by 2.7.8
+Loads unchanged everywhere: exception exception_raised extended float_pi float_special hash_default ints matrix object range regexp regexp_utf8 set shared_encoding_name str_binary str_ivar str_sjis str_subclass str_utf8 struct sym_ascii sym_empty time_local userdef_utf8 usermarshal_string
