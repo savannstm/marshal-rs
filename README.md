@@ -4,45 +4,30 @@
 
 Ports:
 
-- [C API](./capi/) - C bindings, installable via `cargo-c`.
-- [WASM](./wasm/) - WebAssembly bindings.
+- [C API](capi/README.md) ([C17 example](capi/README.md#getting-started)).
+- [WASM](wasm/README.md) ([browser and Node.js examples](wasm/README.md#getting-started)).
 
 ## Installation
+
+Requires Rust 1.85 or newer.
 
 ```bash
 cargo add marshal-rs
 ```
 
-## Features
+## Usage
 
-| Feature  | Pulls in | Gives you                                                                                                                                                                                                                              |
-| -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| _(none)_ | -        | `wire`/`reader`/`writer`: a `no_std`, allocation-free tokenizer and token writer over `&[u8]` / a fixed `&mut [u8]`. Freestanding - usable from embedded Rust or through C API in a C/C++ project with no heap at the tokenizer level. |
-| `alloc`  | `alloc`  | `Arena`, `ValueRef`, `load`/`dump` - the DOM most users want.                                                                                                                                                                          |
-| `std`    | `alloc`  | `std::io`-backed I/O.                                                                                                                                                                                                                  |
-| `serde`  | `alloc`  | Streaming `Serialize`/`Deserialize` for `Arena` (JSON or any other serde format - see below).                                                                                                                                          |
-
-`std` and `serde` are enabled by default. Disable them for a leaner build:
-
-```toml
-marshal-rs = { version = "5", default-features = false, features = ["alloc"] }
-```
-
-For genuinely freestanding use (no allocator at all), depend with `default-features = false` and use only `marshal_rs::{wire, reader, writer}`.
-
-## The `Arena` model
+### Read a Ruby array
 
 Loaded values live in a flat `Arena` of 16-byte `Copy` nodes addressed by `u32` handles.
 
 `load` returns an `Arena<'a>` that borrows strings, bignum digits and mantissa bytes from the input buffer (`Cow<'a, [u8]>`), copying only what must outlive it. Call `.into_owned()` to detach it.
 
-Values are read through `ValueRef`, a cheap `Copy` cursor:
-
 ```rust
 use marshal_rs::{load, ValueRef};
 
-let bytes: &[u8] = /* read from a .rvdata2 file, etc. */
-    &[0x04, 0x08, 0x5b, 0x08, 0x69, 0x06, 0x69, 0x07, 0x69, 0x08];
+// Ruby Marshal bytes for [1, 2, 3]
+let bytes: &[u8] = &[0x04, 0x08, 0x5b, 0x08, 0x69, 0x06, 0x69, 0x07, 0x69, 0x08];
 
 let arena = load(bytes)?;
 let root = ValueRef::root(&arena);
@@ -54,35 +39,46 @@ for item in root.array() {
 # Ok::<(), marshal_rs::ReadError>(())
 ```
 
-- There is no `core::ops::Index`, since a `ValueRef` is constructed on each call. Use `at(index)`, `get("@ivar")` or `lookup(key)`.
-- `lookup` and `lookup_symbol` scan the hash. For many lookups in one big hash, build `ValueRef::symbol_index()` once (symbol-keyed entries by name).
-- `dump(&arena)` writes the arena back to a `Vec<u8>`. It can't fail, since the builder refuses ids that aren't nodes of the arena. An empty arena dumps as `nil`.
+### Build a value and check the serialized result
 
-### Instance variables and wrappers
+```rust
+use marshal_rs::{Arena, ValueRef, dump, load};
 
-- **Instance variables.** A string's or regexp's `E`/`encoding` becomes its [declared encoding](#string-encoding). All others are kept and written back: read them with `ValueRef::extra_ivars()`, add one with `Arena::push_extra_ivar`. An `Object`'s instance variables are its members, so `push_extra_ivar` on one adds a member.
-- **Shared nodes.** `nil`, booleans, fixnums and symbols can't carry instance variables or be `extend`ed: `load` drops their instance variables and rejects an `extend` marker (`load_as` differs, see [Ruby versions](#ruby-versions)).
-- **`extend`.** `ValueRef::extensions()` and `Arena::push_extension` use stream order, and Ruby extends from the last listed module to the first: `obj.extend(A).extend(B)` is `push_extension(B)`, then `push_extension(A)`.
-- **Names.** A non-ASCII class or module path built with `push_class` / `push_module` gets a UTF-8 tag, as Ruby writes it, when its bytes are UTF-8.
-- **Object numbering** follows Ruby's, which `Marshal` links depend on: a value is numbered before what it holds, except a `_dump` string (`u`; numbered after its class name and instance variables, so a `Time` comes after its zone) and a `marshal_dump` / `_dump_data` wrapper (after its class name). An encoding name a symbol carries is numbered as an object too.
-- **Wrappers.** A `marshal_dump` / `_dump_data` result (`U` / `d`) is a node holding the wrapper's class, whose body is a separate node with its own class, `extend`s and instance variables. `ValueRef` reads through to the body (`kind`, `array`, `as_str`, ...), while `class_name`, `extensions` and `extra_ivars` describe the wrapper. `ValueRef::body()` steps to the body, and `is_user_marshal()` / `is_data()` tell the wrappers apart. Build one with `Arena::push_user_marshal` / `push_data`.
-- **Subclasses.** A built-in type's subclass (`C`, `is_user_class()`) is valid only on a string, regexp, array or hash, and `_dump` (`u`, `is_user_defined()`) only on bytes or a string. The loader, `Arena::set_user_class` and `set_user_defined` refuse anything else.
-- **Identity hashes** (Ruby 3.3+) are marked with the class `Hash`, after their own subclass if any: see `ValueRef::compare_by_identity` and `Arena::set_compare_by_identity`.
+let mut arena = Arena::builder();
+let first = arena.push_fixnum(12);
+let second = arena.push_fixnum(34);
+let root = arena.push_array(&[first, second]).unwrap();
+assert!(arena.set_root(root));
 
-### In-place mutation
+// The array still points to the same node, so it sees the edit.
+arena.set_fixnum_value(first, 42).unwrap();
+let bytes = dump(&arena);
+let loaded = load(&bytes)?;
+let values: Vec<_> = ValueRef::root(&loaded).array().filter_map(|v| v.as_i64()).collect();
+assert_eq!(values, [42, 34]);
+# Ok::<(), marshal_rs::ReadError>(())
+```
 
-A loaded `Arena` can be mutated in two ways:
+Changing a node updates every reference to it. To replace just one occurrence, change the slot in its container instead. Keep the original input alive while using a borrowed arena, or call `into_owned()` to detach it.
 
-- **Slot setters** (`set_array_*` / `set_hash_*` / `set_member_*`) repoint one container's slot to another value. The old value stays in the arena, which never reclaims.
-- **Content setters** (`set_*_content` / `set_string_text` / `set_str_with_encoding` / `set_fixnum_value`) overwrite a node's payload and keep its `ValueId`, so every reference to it (Marshal's `@n` back-references) sees the change, as when mutating an object in Ruby. There is none for symbols, since an interned symbol is shared by every use of it, including ivar and class names.
+For other operations, see the [Rust API reference](https://docs.rs/marshal-rs/).
 
-Setters and `push_*` functions:
+## Features
 
-- Every setter, and every `push_*` that takes ids, returns `None` (or `false`) and changes nothing on a wrong kind, an index out of range or a foreign id. So do values no Ruby could read back (an unknown encoding id, an empty class name). What only some Rubies refuse is refused only by an arena from `Arena::builder_for` or `load_as`.
-- Fixnums are 31-bit: `push_fixnum` makes a bignum of a value outside `-2^30..2^30`, and `set_fixnum_value` refuses one.
-- Float text is stored unchecked, since Ruby before 1.9 writes text that is not a plain number. `push_f64` writes it from a number, and `as_f64` reads it as Ruby does, mantissa bytes included.
-- There are no raw flag or class setters: use `set_user_class`, `set_user_defined`, `push_user_marshal`, `push_data`, `push_extension` and `push_extra_ivar`.
-- A new `Arena::builder()` has a `nil` root. Editing a wrapper's id edits its body.
+| Feature | Pulls in | Gives you |
+| --- | --- | --- |
+| _(none)_ | - | `wire`/`reader`/`writer`: a `no_std`, allocation-free tokenizer and token writer over `&[u8]` / a fixed `&mut [u8]`. Freestanding - usable from embedded Rust or through C API in a C/C++ project with no heap at the tokenizer level. |
+| `alloc` | `alloc` | `Arena`, `ValueRef`, `load`/`dump` - the DOM most users want. |
+| `std` | `alloc` | `std::io`-backed I/O. |
+| `serde` | `alloc` | Streaming `Serialize`/`Deserialize` for `Arena` (JSON or any other serde format - see below). |
+
+`std` and `serde` are enabled by default. Disable them for a leaner build:
+
+```toml
+marshal-rs = { version = "5", default-features = false, features = ["alloc"] }
+```
+
+For genuinely freestanding use (no allocator at all), depend with `default-features = false` and use only `marshal_rs::{wire, reader, writer}`.
 
 ## String encoding
 
@@ -123,7 +119,7 @@ assert_eq!(dump(&arena), b"\x04\x08[\x07I\"\x07\xc3\xa9\x06:\x06ETf\x081.5");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-- **`load_as` / `load_many_as`** refuse what that Ruby refuses, as far as the bytes alone tell (`ReadError::Unsupported`): from 2.7, for example, an instance variable on a number or class reference, or an encoding on an array. They also accept what every Ruby loads and `load` doesn't: negative instance variable counts, `extend` on `nil`, `true` and `false`, and trailing bytes. Nothing that needs your classes is checked.
+- **`load_as` / `load_many_as`** refuse what that Ruby refuses, as far as the bytes alone tell (`ReadError::Unsupported`): from 2.7, for example, an instance variable on a number or class reference, an encoding on an array, or a symbol that is not valid in its encoding (2.7 takes US-ASCII, UTF-16 and UTF-32 ones). They also accept what every Ruby loads and `load` doesn't: negative instance variable counts, `extend` on `nil`, `true` and `false`, and trailing bytes. Nothing that needs your classes is checked.
 - **`Arena::builder_for`** (and an arena from `load_as`) builds as that Ruby writes, and refuses what it can't load. For 1.8, names, symbols and `push_string` have no encoding; 1.9 binary symbols get their empty wrapper; only 3.3+ tags non-ASCII class and module paths and marks identity hashes. Methods given an encoding or text keep it as given.
 - **Floats.** `dump` writes float text as the arena's Ruby does: 17 digits (`%.17g`) up to 1.9.2, the shortest text after. Without a version it writes the shortest text, so the value is kept but the bytes may differ; use `load_as` for byte-exact output.
 - **Mantissa bytes** (the tail Ruby 1.9.2 and earlier add after float text) are kept, with the 17-digit text they come with. `push_f64` adds them for those versions where the value needs them. `Arena::set_mantissa_bytes` overrides: `None` (default) keeps each float's own, `Some(false)` writes none, `Some(true)` writes one for every float that needs it, in any Ruby. A float whose 17-digit text plus tail would not read back to its value keeps its own text.
@@ -169,15 +165,6 @@ See `src/ser.rs` for the full reference.
 - The envelope carries no Ruby version, nor what only some Rubies write (`extend` on `nil` or a boolean, the empty instance-variable wrappers of 1.8 and 1.9). Use `convert_to` after reading one to target a Ruby.
 - Errors: unknown `__flags` or `__` keys; `__class`, `__encoding`, `__default` or `old_module` on a type that can't have it; empty class or module paths; nesting deeper than `marshal_rs::ser::MAX_NESTING` (256), reading or writing; and writing a document that shared values would expand far beyond the arena's size.
 - Keys may come in any order, but an envelope whose `__type` is not first is buffered, costing time and memory.
-
-## API
-
-The Rust API is documented on [docs.rs](https://docs.rs/marshal-rs). The bindings have their own inventories: [C API](capi/README.md#api) and [WASM](wasm/README.md#api).
-
-## Benchmarks
-
-- `cargo bench --bench load_dump`: load/dump throughput.
-- `cargo bench --bench marshal_c_compare`: the same, plus Ruby's stock `Marshal` (`marshal.c`) via a `ruby` on `PATH`.
 
 ## References
 

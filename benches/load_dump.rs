@@ -8,6 +8,14 @@
 //! external fixture dependency; `examples/fixture_check.rs` is what
 //! exercises real RPG Maker data.
 
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
 use criterion::{Criterion, criterion_group, criterion_main};
 use marshal_rs::{Arena, dump, load};
 use std::hint::black_box;

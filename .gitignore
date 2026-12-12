@@ -13,3 +13,5 @@
 .codegraph
 
 target
+
+wasm/pkg*

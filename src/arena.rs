@@ -147,7 +147,7 @@ impl Node {
     /// A `Float` node: its `f64` bits fill the two payload fields.
     #[inline]
     #[allow(clippy::cast_possible_truncation)] // Low 32 bits go in `a`, high 32 in `b`.
-    pub(crate) fn float(value: f64) -> Self {
+    pub(crate) const fn float(value: f64) -> Self {
         let bits = value.to_bits();
         let mut node = Self::new(Kind::Float);
         node.a = bits as u32;
@@ -255,15 +255,44 @@ impl<'a> Arena<'a> {
         self.version
     }
 
-    /// Why Ruby `version` cannot load an instance variable `name`, holding a value of kind `value`, on `target`.
+    /// Why Ruby 1.9 and later cannot take `value` as the value of an `encoding` instance variable, which they look up
+    /// as a C string, whatever it is on. A string must have no NUL; a value Ruby has no `to_str` for fails. Whether the
+    /// class of an object, a subclass, an extended value or a `_load`/`marshal_load` result has one is not known here.
+    pub(crate) fn encoding_name_refusal(&self, value: ValueId) -> Option<&'static str> {
+        let node = self.node(value);
+        let classless = !node.flags.intersects(
+            Flags::WRAPPER
+                .with(Flags::USER_CLASS)
+                .with(Flags::EXTENDED)
+                .with(Flags::USER_DEFINED),
+        );
+        match node.kind {
+            // The bytes of a `_dump` value become the name too, if it tags a string.
+            Kind::Bytes | Kind::Str if !node.flags.intersects(Flags::WRAPPER) => self
+                .blob(node.a)
+                .contains(&0)
+                .then_some("Ruby 1.9 and later refuse an encoding name with a NUL byte"),
+            Kind::Object | Kind::Struct | Kind::Bytes | Kind::Str => None,
+            _ => classless.then_some("Ruby 1.9 and later need a string for an encoding name"),
+        }
+    }
+
+    /// Why Ruby `version` cannot load an instance variable `name`, holding `value`, on `target`.
     pub(crate) fn ivar_refusal(
         &self,
         version: RubyVersion,
         target: ValueId,
         name: &[u8],
-        value: Kind,
+        value: ValueId,
     ) -> Option<&'static str> {
         let node = self.node(target);
+        let value_node = self.node(value);
+        if !version.is_1_8() && name == b"encoding" {
+            if let Some(reason) = self.encoding_name_refusal(value) {
+                return Some(reason);
+            }
+        }
+        let value = value_node.kind;
         // The class of a `marshal_dump` or `_dump_data` value is not known here, so nothing is refused on one.
         if node.flags.intersects(Flags::WRAPPER) {
             return None;
@@ -280,9 +309,19 @@ impl<'a> Arena<'a> {
             Kind::Nil | Kind::True | Kind::False | Kind::Fixnum | Kind::Float | Kind::Bignum => {
                 Some("Ruby 2.7 and later refuse an instance variable on nil, a boolean or a number")
             }
-            // 3.3 and later read the encoding of the name, and nothing else.
+            Kind::Symbol => Some("Ruby 2.7 and later refuse an instance variable on a symbol, which is frozen"),
+            // 3.3 and later take `E` with a boolean and `encoding` with a name they know, and nothing else.
             Kind::Class | Kind::Module => {
-                (version == RubyVersion::V2_7 || node.flags.contains(Flags::OLD_MODULE) || !encoding)
+                let taken = match name {
+                    b"E" => matches!(value, Kind::True | Kind::False),
+                    b"encoding" => {
+                        !matches!(value, Kind::Bytes | Kind::Str)
+                            || value_node.flags.intersects(Flags::WRAPPER)
+                            || crate::encoding::names_class_encoding(self.blob(value_node.a))
+                    }
+                    _ => false,
+                };
+                (version == RubyVersion::V2_7 || node.flags.contains(Flags::OLD_MODULE) || !taken)
                     .then_some("Ruby refuses this instance variable on a class or module reference")
             }
             Kind::Array | Kind::Hash | Kind::Object | Kind::Struct if encoding => {
@@ -300,9 +339,12 @@ impl<'a> Arena<'a> {
     pub(crate) fn ivar_wrap_refusal(&self, version: RubyVersion, target: ValueId, count: u32) -> Option<&'static str> {
         let node = self.node(target);
         let reference = matches!(node.kind, Kind::Class | Kind::Module);
+        // Nested wrappers are dumped as one, so what an inner one gave counts too.
         let refused = version >= RubyVersion::V2_7
             && reference
-            && (version == RubyVersion::V2_7 || node.flags.contains(Flags::OLD_MODULE) || count > 1);
+            && (version == RubyVersion::V2_7
+                || node.flags.contains(Flags::OLD_MODULE)
+                || count as usize + self.extra_ivars_of(target).len() > 1);
         refused.then_some("Ruby refuses instance variables on a class or module reference")
     }
 
@@ -449,9 +491,35 @@ impl<'a> Arena<'a> {
         id
     }
 
+    /// Leaves a class or module reference one `E`, holding the value set last, as Ruby does and
+    /// [`Arena::insert_extra_ivar`] does. Only nested wrappers give more.
+    fn merge_path_tags(&mut self) {
+        let mut len = 0;
+        // The target of the last `E` kept, and where it is.
+        let mut tag = None;
+        for at in 0..self.extra_ivars.len() {
+            let (target, name, value) = self.extra_ivars[at];
+            if matches!(self.nodes[target as usize].kind, Kind::Class | Kind::Module) && self.symbol_bytes(name) == b"E"
+            {
+                match tag {
+                    Some((tagged, kept)) if tagged == target => {
+                        let kept: &mut (ValueId, SymId, ValueId) = &mut self.extra_ivars[kept];
+                        kept.2 = value;
+                        continue;
+                    }
+                    _ => tag = Some((target, len)),
+                }
+            }
+            self.extra_ivars[len] = (target, name, value);
+            len += 1;
+        }
+        self.extra_ivars.truncate(len);
+    }
+
     /// Sorts the side tables looked up by node id, after a load.
     pub(crate) fn finish_load(&mut self) {
         self.extra_ivars.sort_by_key(|&(target, ..)| target);
+        self.merge_path_tags();
         self.custom_encodings.sort_by_key(|&(target, _)| target);
         self.wrappers.sort_by_key(|&(wrapper, _)| wrapper);
         // Extensions complete innermost-first, so a value's run comes out in reverse stream order.
@@ -890,7 +958,7 @@ impl Arena<'_> {
     }
 
     /// Sets how `dump` writes mantissa tails; see [`Arena::mantissa_bytes`].
-    pub fn set_mantissa_bytes(&mut self, mode: Option<bool>) {
+    pub const fn set_mantissa_bytes(&mut self, mode: Option<bool>) {
         self.mantissa_bytes = mode;
     }
 
@@ -1038,7 +1106,7 @@ impl Arena<'_> {
     /// `None` if any id is not a node of this arena.
     pub fn push_hash(&mut self, pairs: &[(ValueId, ValueId)], default: Option<ValueId>) -> Option<ValueId> {
         let valid = pairs.iter().all(|&(k, v)| self.contains(k) && self.contains(v))
-            && default.map_or(true, |id| self.contains(id));
+            && default.is_none_or(|id| self.contains(id));
         if !valid {
             return None;
         }
@@ -1167,7 +1235,7 @@ impl Arena<'_> {
 
     /// Whether the arena's Ruby writes the encoding of a class or module reference: 3.3 and later do.
     fn tags_paths(&self) -> bool {
-        self.version.map_or(true, |version| version >= RubyVersion::V3_3)
+        self.version.is_none_or(|version| version >= RubyVersion::V3_3)
     }
 
     const fn is_non_ascii_utf8(path: &[u8]) -> bool {
@@ -1287,6 +1355,14 @@ impl Arena<'_> {
             self.nodes[id as usize].bits |= Node::IDENTITY_SUBCLASS;
         }
         true
+    }
+
+    /// Gives the user-class hash `id` the second `Hash` marker. Unlike [`Arena::set_compare_by_identity`], this does so
+    /// even when the first marker already names `Hash`, as a loaded stream can.
+    #[cfg(feature = "serde")]
+    pub(crate) fn mark_identity_subclass(&mut self, id: ValueId) {
+        let id = self.resolve(id);
+        self.nodes[id as usize].bits |= Node::IDENTITY_SUBCLASS;
     }
 
     /// Undoes [`Arena::set_user_class`]; `false` if `id` has no user class.
@@ -1409,9 +1485,8 @@ impl Arena<'_> {
         }
         let node = self.nodes[target as usize];
         if let Some(version) = self.version {
-            let kind = self.nodes[value as usize].kind;
             if self
-                .ivar_refusal(version, target, self.symbol_bytes(sym), kind)
+                .ivar_refusal(version, target, self.symbol_bytes(sym), value)
                 .is_some()
             {
                 return false;

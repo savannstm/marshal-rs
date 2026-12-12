@@ -195,7 +195,7 @@ fn names_that_are_not_utf8_come_back_exactly() {
     let symbol = arena.push_symbol(name.clone());
     let float = arena.push_float(b"1.5\0\xff\xfe".to_vec());
     let object = arena
-        .push_object(name.clone(), &[(name.clone(), symbol), (b"@plain".to_vec(), float)])
+        .push_object(name.clone(), &[(name, symbol), (b"@plain".to_vec(), float)])
         .unwrap();
     arena.set_root(object);
 

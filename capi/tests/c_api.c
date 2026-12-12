@@ -1,4 +1,4 @@
-#include <marshal-rs/marshal.h>
+#include <marshal-rs/marshal-rs.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -113,8 +113,8 @@ static const uint8_t HASH_FIXTURE[] = {
 static MrsValueId hash_lookup_symbol(const MrsArena* arena, MrsValueId hash, const char* name) {
     size_t name_len = strlen(name);
     uint32_t len = mrs_hash_len(arena, hash);
-    for (uint32_t i = 0; i < len; i++) {
-        MrsValueId key = mrs_hash_key_at(arena, hash, i);
+    for (uint32_t idx = 0; idx < len; idx++) {
+        MrsValueId key = mrs_hash_key_at(arena, hash, idx);
         if (mrs_kind(arena, key) != MRS_KIND_SYMBOL) {
             continue;
         }
@@ -122,7 +122,7 @@ static MrsValueId hash_lookup_symbol(const MrsArena* arena, MrsValueId hash, con
         size_t len_out;
         CHECK(mrs_as_bytes(arena, key, &ptr, &len_out));
         if (len_out == name_len && memcmp(ptr, name, name_len) == 0) {
-            return mrs_hash_value_at(arena, hash, i);
+            return mrs_hash_value_at(arena, hash, idx);
         }
     }
     return MRS_VALUE_ID_NONE;
@@ -148,10 +148,10 @@ static void test_hash_traversal_and_dump_roundtrip(void) {
         CHECK(len == 5 && memcmp(ptr, "Alice", 5) == 0);
     }
 
-    MrsValueId hp = hash_lookup_symbol(arena, root, "hp");
-    CHECK(hp != MRS_VALUE_ID_NONE);
+    MrsValueId hp_id = hash_lookup_symbol(arena, root, "hp");
+    CHECK(hp_id != MRS_VALUE_ID_NONE);
     int64_t hp_value = 0;
-    CHECK(mrs_as_i64(arena, hp, &hp_value));
+    CHECK(mrs_as_i64(arena, hp_id, &hp_value));
     CHECK(hp_value == 30);
 
     MrsValueId tags = hash_lookup_symbol(arena, root, "tags");
@@ -174,7 +174,7 @@ static void test_hash_traversal_and_dump_roundtrip(void) {
     uint8_t* dumped = mrs_dump(arena, &out_len);
     CHECK(dumped != NULL);
     CHECK(out_len == sizeof(HASH_FIXTURE));
-    CHECK(memcmp(dumped, HASH_FIXTURE, out_len) == 0);
+    CHECK(memcmp(dumped, HASH_FIXTURE, out_len) == 0);  // NOLINT(clang-analyzer-unix.cstring.NullArg)
     mrs_buffer_free(dumped, out_len);
 
     mrs_arena_free(arena);
@@ -377,22 +377,22 @@ static void test_flags_and_member_lookup(void) {
 }
 
 static int test_real_fixture(const char* path) {
-    FILE* f = fopen(path, "rb");
-    if (!f) {
+    FILE* file = fopen(path, "rb");
+    if (!file) {
         fprintf(stderr, "could not open %s\n", path);
         return 1;
     }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
     uint8_t* buf = malloc((size_t)size);
-    if (fread(buf, 1, (size_t)size, f) != (size_t)size) {
+    if (fread(buf, 1, (size_t)size, file) != (size_t)size) {
         fprintf(stderr, "short read on %s\n", path);
         free(buf);
-        fclose(f);
+        fclose(file);
         return 1;
     }
-    fclose(f);
+    fclose(file);
 
     MrsError err = MRS_ERROR_UNSUPPORTED;
     MrsArena* arena = mrs_load(buf, (size_t)size, &err);
@@ -428,8 +428,8 @@ int main(int argc, char** argv) {
     test_invalid_ids_are_harmless();
     test_building_and_wrappers();
 
-    for (int i = 1; i < argc; i++) {
-        test_real_fixture(argv[i]);
+    for (int idx = 1; idx < argc; idx++) {
+        test_real_fixture(argv[idx]);
     }
 
 #ifdef MRS_TEST_NO_STD

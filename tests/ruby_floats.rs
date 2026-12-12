@@ -2,12 +2,13 @@
 //! `tests/ruby_floats/floats.rb`, which prints the doubles it is given and what it writes and reads for them; the
 //! tests take the doubles from Ruby's output, so they need no generator here. Without `RUBIES` they do nothing.
 //!
-//!   RUBIES=<ruby>;<ruby>;... cargo test --test ruby_floats
+//!   RUBIES=<ruby>;<ruby>;... cargo test --test `ruby_floats`
 //!
 //! Use `RUBIES` as in `ruby_matrix.rs`: every interpreter to compare, separated by `:` (`;` on Windows).
 #![cfg(feature = "alloc")]
 
 use marshal_rs::{Arena, RubyVersion, ValueRef, dump, load_as};
+use std::fmt::Write as _;
 use std::{path::PathBuf, process::Command};
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ruby_floats/floats.rb");
@@ -109,10 +110,19 @@ fn from_hex(text: &str) -> Vec<u8> {
 }
 
 fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            write!(out, "{byte:02x}").unwrap();
+            out
+        })
 }
 
 /// Whether two doubles are the same number: equal, or both NaN (the bits of a NaN are not part of the value).
+#[allow(
+    clippy::float_cmp,
+    reason = "The test requires exact round trips, including special float values."
+)]
 fn same_float(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }
@@ -240,5 +250,75 @@ fn every_ruby_loads_what_marshal_rs_writes_as_it_loads_its_own() {
             ruby.name,
             problems[..problems.len().min(10)].join("\n")
         );
+    }
+}
+
+/// Hexadecimal float text, which no Ruby writes but 1.9 and later read, each in its own way.
+#[test]
+fn every_ruby_reads_hex_float_text_as_marshal_rs_does() {
+    const TEXTS: &[&str] = &[
+        "0x",
+        "0x.",
+        "0x.8",
+        "0x1",
+        "-0x1A",
+        "0x000",
+        "0x1.",
+        "0x1.8",
+        "0X3333.30",
+        "0x1.8p3",
+        "0x1.p3",
+        "0x.8p1",
+        "-0x10p-4",
+        "0xp1",
+        "0x1p",
+        "0x1p+",
+        "0x0.0001p20",
+        "0x00.00ffp8",
+        "0x1p1023",
+        "0x1p1024",
+        "0x1p-1074",
+        "0x1p-1075",
+        "0x1.8p-1075",
+        "0x1.fffffffffffff8p0",
+        "0x123456789abcdef0123.456789p-3",
+        "0x1p99999999999999999999",
+        "0x1p-99999999999999999999",
+    ];
+    // `f`, then the length as Marshal writes a small count.
+    let dumps: Vec<Vec<u8>> = TEXTS
+        .iter()
+        .map(|text| {
+            let len = u8::try_from(text.len() + 5).expect("a short text");
+            [&[4, 8, b'f', len][..], text.as_bytes()].concat()
+        })
+        .collect();
+    for (index, ruby) in rubies().iter().enumerate() {
+        if ruby.version < RubyVersion::V1_9_2 {
+            continue;
+        }
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("ruby-floats-{index}-hex.hex"));
+        let lines: String = dumps.iter().map(|dump| to_hex(dump) + "\n").collect();
+        std::fs::write(&path, lines).expect("write the dumps");
+        let loaded = run_script(ruby, &["load", path.to_str().expect("UTF-8 path")]);
+        assert_eq!(loaded.lines().count(), TEXTS.len(), "{}: one line per dump", ruby.name);
+
+        let mut problems = Vec::new();
+        for ((text, bytes), line) in TEXTS.iter().zip(&dumps).zip(loaded.lines()) {
+            let theirs = line
+                .strip_prefix("ok ")
+                .map(|bits| f64::from_bits(u64::from_str_radix(bits, 16).expect("hex bits")));
+            let ours = load_as(bytes, ruby.version)
+                .ok()
+                .and_then(|arena| ValueRef::root(&arena).as_f64());
+            // The `ldexp` of the old Windows builds rounds this subnormal down to zero.
+            if cfg!(windows) && ruby.version <= RubyVersion::V1_9_3 && *text == "0x1.8p-1075" {
+                continue;
+            }
+            if theirs.map(f64::to_bits) != ours.map(f64::to_bits) {
+                problems.push(format!("{text}: Ruby reads {line}, marshal-rs {ours:?}"));
+            }
+        }
+        assert!(problems.is_empty(), "{} differs:\n{}", ruby.name, problems.join("\n"));
     }
 }

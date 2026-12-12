@@ -1,0 +1,49 @@
+# Marshal stream tokens for the load and capi targets (afl-fuzz -x). Lengths are Ruby's packed ints: n + 5 below 123.
+"\x04\x08"
+
+# The encoding ivars as written: one ivar (\x06), the symbol, then its value.
+"\x06:\x06ET"
+"\x06:\x06EF"
+":\x06E"
+":\x0dencoding"
+"\x06:\x0dencoding\"\x0aUTF-8"
+"\x06:\x0dencoding\"\x0eShift_JIS"
+"\x06:\x0dencoding\"\x10Windows-31J"
+"\x06:\x0dencoding\"\x0bEUC-JP"
+"\x06:\x0dencoding\"\x0dUS-ASCII"
+"\x06:\x0dencoding\"\x0fASCII-8BIT"
+
+# Compare-by-identity marker, and the class name the loader and converter check.
+":\x06K"
+":\x09Hash"
+
+# Encoding names the value accessors and the 1.8 converter treat specially.
+"UTF-16"
+"UTF-16BE"
+"UTF-16LE"
+"UTF-32"
+"UTF-32BE"
+"UTF-32LE"
+"UTF-7"
+"IBM037"
+"CP50220"
+"CP50221"
+"ISO-2022-JP"
+"ISO-2022-JP-2"
+"ISO-2022-JP-KDDI"
+
+# Float text, as Ruby writes and reads it.
+"f\x08nan"
+"f\x08inf"
+"f\x09-inf"
+"nan"
+"inf"
+"-inf"
+"0x"
+"e+"
+"e-"
+"1.5\x00"
+
+# Bignum heads.
+"l+"
+"l-"

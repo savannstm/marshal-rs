@@ -1,3 +1,7 @@
+#![allow(
+    clippy::redundant_clone,
+    reason = "Owned fixture bytes must remain available after loading an arena that may borrow them."
+)]
 //! marshal-rs against data written by real Ruby.
 //!
 //! Every fixture here is produced by a Ruby interpreter when the tests run (`tests/fixtures/generate.rb` with Ruby 4
@@ -17,6 +21,22 @@
 //! separated: `4`, `1.8.1`, `1.8.7`, `1.9.2`, `1.9.3`, `2.7`, `3.3`, `3.4`, or `all`); each skipped set prints a note.
 //! Fixtures that fail are listed by name, with the reason, so a
 //! failing run is a bug list.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
+#![allow(
+    clippy::option_if_let_else,
+    reason = "Explicit branches keep the operation readable."
+)]
+#![allow(
+    clippy::too_many_lines,
+    reason = "Keep the complete format operation or test scenario together."
+)]
+#![allow(
+    clippy::tuple_array_conversions,
+    reason = "Named values explain the individual fixture elements."
+)]
 #![cfg(not(miri))]
 
 use marshal_rs::{
@@ -24,6 +44,7 @@ use marshal_rs::{
     ser::{BinaryMode, Envelope},
 };
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -492,9 +513,14 @@ fn marshal_round_trips_are_bit_identical_and_ruby_loads_them() {
                     problems.push(format!(
                         "[{}] {}: the dump after load_as is not the input",
                         set.label, fixture.name
-                    ))
+                    ));
                 }
                 Ok(_) => {}
+                // Loading as that Ruby refuses what it refuses, its own dump included.
+                Err(_)
+                    if KNOWN_OWN_READ_FAILURES
+                        .iter()
+                        .any(|&(label, name, _)| label == set.label && name == fixture.name) => {}
                 Err(error) => problems.push(format!("[{}] {}: {error}", set.label, fixture.name)),
             }
             match marshal_dump_of(&bytes, is_many(fixture)) {
@@ -1745,7 +1771,7 @@ fn values_built_with_the_api_dump_like_ruby() {
                     .iter()
                     .zip(&bytes)
                     .position(|(a, b)| a != b)
-                    .unwrap_or(built.len().min(bytes.len()));
+                    .unwrap_or_else(|| built.len().min(bytes.len()));
                 problems.push(format!(
                     "[{}] {}: built {} bytes, Ruby wrote {}, first difference at {at}",
                     set.label,
@@ -1930,7 +1956,7 @@ fn changes_made_with_the_api_match_what_ruby_writes() {
                 .iter()
                 .zip(&after)
                 .position(|(a, b)| a != b)
-                .unwrap_or(changed.len().min(after.len()));
+                .unwrap_or_else(|| changed.len().min(after.len()));
             problems.push(format!(
                 "{name}: Ruby wrote {} bytes, the changed arena dumps {} (first difference at {at})",
                 after.len(),
@@ -2200,7 +2226,7 @@ fn damaged_fixtures_never_panic_and_dump_to_a_fixed_point() {
             }
             for n in 0..15 {
                 let mut bytes = original.clone();
-                for _ in 0..1 + next() % 3 {
+                for _ in 0..=(next() % 3) {
                     let at = (next() % bytes.len() as u64) as usize;
                     match next() % 5 {
                         0 => bytes[at] = next() as u8,
@@ -2248,18 +2274,22 @@ fn damaged_fixtures_never_panic_and_dump_to_a_fixed_point() {
             if ruby_said != Some(*accepted) {
                 disagreements += 1;
                 let ruby_word = ruby_said.map_or("reports nothing", verdict);
-                report.push_str(&format!(
-                    "[{}] {name}: marshal-rs {}, Ruby {ruby_word}\n",
+                writeln!(
+                    report,
+                    "[{}] {name}: marshal-rs {}, Ruby {ruby_word}",
                     set.label,
                     verdict(*accepted)
-                ));
+                )
+                .unwrap();
             }
         }
-        report.push_str(&format!(
-            "[{}] {disagreements} of {} damaged streams differ from Ruby\n",
+        writeln!(
+            report,
+            "[{}] {disagreements} of {} damaged streams differ from Ruby",
             set.label,
             verdicts.len()
-        ));
+        )
+        .unwrap();
     }
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("damaged-report.txt");
     fs::write(&path, &report).unwrap();

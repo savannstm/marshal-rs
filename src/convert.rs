@@ -68,7 +68,7 @@ impl Arena<'_> {
     ///
     /// `untagged` names the encoding to give strings, regexps and non-ASCII names that have none when `target` is
     /// 1.9 or later, as Ruby 1.8 data does; `None` leaves them binary. It is also applied to data that was binary on
-    /// purpose, and never to `_dump` bytes. No text is transcoded or checked.
+    /// purpose, and never to `_dump` bytes. No text is transcoded, and only symbols are checked against their encoding.
     ///
     /// Changed are float text, encoding tags (Ruby 1.8 has none), regexp option bits, class and module tags, and the
     /// markers `target` never writes. What depends on a class is not: the order of instance variables and hash keys,
@@ -78,7 +78,8 @@ impl Arena<'_> {
     ///
     /// Returns [`ConvertError`], with the arena unchanged, if it holds something `target` cannot load: for Ruby 2.7
     /// and later, instance variables or an `extend` on a number, or instance variables other than the encoding on a
-    /// class, module or `marshal_dump` value; for Ruby 1.8, an empty symbol or one with a NUL.
+    /// class, module or `marshal_dump` value; for Ruby 1.8, an empty symbol or one with a NUL; for 1.9 and later, an
+    /// encoding name with a NUL, or a symbol whose bytes are not valid in the encoding it would get.
     pub fn convert_to(&mut self, target: RubyVersion, untagged: Option<&[u8]>) -> Result<(), ConvertError> {
         let source = self.version.unwrap_or_default();
         let written = self.written();
@@ -88,6 +89,7 @@ impl Arena<'_> {
             .filter(|_| !target.is_1_8())
             .map(|name| crate::encoding::encoding_id(name).map_or((ENCODING_CUSTOM, Some(name)), |id| (id, None)))
             .filter(|&(id, _)| id != ENCODING_ASCII_8BIT);
+        self.check_encodings(&written, target, untagged)?;
 
         self.convert_symbols(&written, target, untagged);
         self.drop_unwritten_ivars(&written, target);
@@ -98,7 +100,10 @@ impl Arena<'_> {
             names.extend(
                 ivars
                     .filter(|ivar| matches!(self.symbol_bytes(ivar.1), b"E" | b"encoding"))
-                    .map(|ivar| ivar.2),
+                    .map(|ivar| ivar.2)
+                    // Only a string names an encoding. A damaged stream can point the ivar at any value, even its
+                    // owner, which still has to be converted.
+                    .filter(|&value| matches!(self.node(value).kind, Kind::Bytes | Kind::Str)),
             );
         }
         for &id in &written.values {
@@ -161,6 +166,94 @@ impl Arena<'_> {
         written
     }
 
+    /// Whether Ruby `target` can take the encodings in `written` once converted, `untagged` given: 1.9 and later look a
+    /// name up as a C string, which has no NUL, and refuse a symbol whose bytes are not characters of its encoding.
+    fn check_encodings(
+        &self,
+        written: &Written,
+        target: RubyVersion,
+        untagged: Option<Tag<'_>>,
+    ) -> Result<(), ConvertError> {
+        const NUL: &str = "Ruby 1.9 and later refuse an encoding name with a NUL byte";
+        if target.is_1_8() {
+            return Ok(());
+        }
+        if untagged
+            .and_then(|(_, name)| name)
+            .is_some_and(|name| name.contains(&0))
+        {
+            return Err(ConvertError {
+                value: self.root,
+                reason: NUL,
+            });
+        }
+        for &(sym, value) in &written.symbols {
+            let bytes = self.symbol_bytes(sym);
+            let tag = self.sym_encodings[sym as usize];
+            // The tag `convert_symbols` gives it.
+            let (id, custom) = match untagged {
+                Some(untagged) if tag == ENCODING_ASCII_8BIT && !bytes.is_ascii() => untagged,
+                _ => (tag, self.symbol_custom_encoding(sym)),
+            };
+            if id == ENCODING_ASCII_8BIT {
+                continue;
+            }
+            let Some(name) = custom.or_else(|| encoding_name(id)) else {
+                continue;
+            };
+            if name.contains(&0) {
+                return Err(ConvertError { value, reason: NUL });
+            }
+            if !crate::encoding::takes_symbol(target, bytes, name) {
+                return Err(ConvertError {
+                    value,
+                    reason: "Ruby 1.9 and later refuse a symbol whose bytes are not valid in its encoding",
+                });
+            }
+        }
+        for &value in &written.values {
+            if self.custom_encoding_of(value).is_some_and(|name| name.contains(&0)) {
+                return Err(ConvertError { value, reason: NUL });
+            }
+            if let Some(reason) = self.kept_encoding_refusal(value, target) {
+                return Err(ConvertError { value, reason });
+            }
+        }
+        Ok(())
+    }
+
+    /// Why Ruby `target`, 1.9 or later, cannot load an `encoding` instance variable that converting `id` keeps: an
+    /// object's, any of a `marshal_dump` value's for 1.9, or the tag of a class reference for 3.3 and later.
+    fn kept_encoding_refusal(&self, id: ValueId, target: RubyVersion) -> Option<&'static str> {
+        let node = self.node(id);
+        let refusal = |name: SymId, value: ValueId| {
+            (self.symbol_bytes(name) == b"encoding")
+                .then(|| self.encoding_name_refusal(value))
+                .flatten()
+        };
+        let mut ivars = self.extra_ivars_of(id).iter();
+        if node.flags.intersects(Flags::WRAPPER) {
+            return ivars
+                .filter(|_| target.is_1_9())
+                .find_map(|ivar| refusal(ivar.1, ivar.2));
+        }
+        match node.kind {
+            Kind::Object => {
+                let (start, len) = (node.a as usize, node.b as usize);
+                self.members[start..start + len]
+                    .iter()
+                    .find_map(|&(name, value)| refusal(name, value))
+            }
+            // `convert_path` keeps the first tag only.
+            Kind::Class | Kind::Module if target >= RubyVersion::V3_3 && !node.flags.contains(Flags::OLD_MODULE) => {
+                ivars
+                    .find(|ivar| matches!(self.symbol_bytes(ivar.1), b"E" | b"encoding"))
+                    .and_then(|ivar| self.ivar_refusal(target, id, self.symbol_bytes(ivar.1), ivar.2))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether Ruby `target` can load everything in `written`, once converted.
     fn check(&self, written: &Written, target: RubyVersion) -> Result<(), ConvertError> {
         if target.is_1_8() {
@@ -201,8 +294,7 @@ impl Arena<'_> {
             if node.kind == Kind::Object && !wrapper {
                 let (start, len) = (node.a as usize, node.b as usize);
                 for &(name, member) in &self.members[start..start + len] {
-                    let kind = self.node(member).kind;
-                    if let Some(reason) = self.ivar_refusal(target, value, self.symbol_bytes(name), kind) {
+                    if let Some(reason) = self.ivar_refusal(target, value, self.symbol_bytes(name), member) {
                         return Err(ConvertError { value, reason });
                     }
                 }
@@ -404,11 +496,15 @@ impl Arena<'_> {
                 .retain(|&(owner, name, _)| owner != id || !matches!(&*symbols[name as usize], b"E" | b"encoding"));
             return;
         }
+        // 3.3 and later load one tag. Nested wrappers in a damaged stream can give more.
+        let mut tagged = false;
+        let symbols = &self.symbols;
+        self.extra_ivars.retain(|&(owner, name, _)| {
+            owner != id
+                || !matches!(&*symbols[name as usize], b"E" | b"encoding")
+                || !core::mem::replace(&mut tagged, true)
+        });
         let path = self.blob(node.a);
-        let tagged = self
-            .extra_ivars_of(id)
-            .iter()
-            .any(|ivar| matches!(self.symbol_bytes(ivar.1), b"E" | b"encoding"));
         if tagged || path.is_ascii() {
             return;
         }
@@ -417,6 +513,10 @@ impl Arena<'_> {
             None if core::str::from_utf8(path).is_ok() => b"UTF-8",
             None => return,
         };
+        // A tag the target would refuse on a reference is left off.
+        if !crate::encoding::names_class_encoding(name) {
+            return;
+        }
         let (symbol, value) = if name == encoding_name(ENCODING_UTF_8).unwrap_or_default() {
             (b"E".as_slice(), self.push_bool(true))
         } else {

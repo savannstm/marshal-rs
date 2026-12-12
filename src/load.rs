@@ -642,7 +642,7 @@ fn refuse_ivar(
     refuse(
         scratch
             .version
-            .and_then(|version| arena.ivar_refusal(version, target, arena.symbol_bytes(name), arena.node(value).kind)),
+            .and_then(|version| arena.ivar_refusal(version, target, arena.symbol_bytes(name), value)),
     )
 }
 
@@ -773,9 +773,16 @@ impl Scratch {
         }
         let (encoding, custom) = match reader.last_symbol_encoding() {
             SymbolEncoding::Bare => (crate::encoding::ENCODING_ASCII_8BIT, None),
-            SymbolEncoding::Utf8 => (crate::encoding::ENCODING_UTF_8, None),
-            SymbolEncoding::UsAscii => (crate::encoding::ENCODING_US_ASCII, None),
+            SymbolEncoding::Utf8 => {
+                self.refuse_symbol(bytes, b"UTF-8")?;
+                (crate::encoding::ENCODING_UTF_8, None)
+            }
+            SymbolEncoding::UsAscii => {
+                self.refuse_symbol(bytes, b"US-ASCII")?;
+                (crate::encoding::ENCODING_US_ASCII, None)
+            }
             SymbolEncoding::Named(name) => {
+                self.refuse_symbol(bytes, name)?;
                 let mut node = Node::new(Kind::Bytes);
                 node.a = arena.push_blob(Cow::Borrowed(name));
                 let name_node = arena.push_node(node);
@@ -790,11 +797,16 @@ impl Scratch {
                 if !matches!(node.kind, Kind::Bytes | Kind::Str) {
                     return Err(ReadError::Unsupported("symbol encoding that is not a string"));
                 }
+                self.refuse_symbol(bytes, arena.blob(node.a))?;
                 self.encoding_of_name(arena, node.a)
             }
         };
         let id = arena.intern_symbol_tagged(Cow::Borrowed(bytes), encoding, custom);
-        if reader.last_symbol_wrapped() && encoding == crate::encoding::ENCODING_ASCII_8BIT {
+        // Ruby 1.8 never writes the wrapper, and refuses it where a symbol names a class or an instance variable. The
+        // keys of an encoding are always written bare, and one cannot be read wrapped.
+        let bare_only =
+            arena.version.is_some_and(crate::wire::RubyVersion::is_1_8) || matches!(bytes, b"E" | b"encoding");
+        if reader.last_symbol_wrapped() && encoding == crate::encoding::ENCODING_ASCII_8BIT && !bare_only {
             arena.mark_symbol_wrapped(id);
         }
         // The reader numbers every symbol it reads, including the `E`/`encoding` inside a symbol's own wrapper,
@@ -804,6 +816,23 @@ impl Scratch {
         }
         self.symbol_ids[index] = id;
         Ok(id)
+    }
+
+    /// Refuses, for Ruby 1.9 and later, a symbol tagged with an encoding `name` that has a NUL in it, or whose `bytes`
+    /// are not characters of that encoding: Ruby raises on both.
+    fn refuse_symbol(&self, bytes: &[u8], name: &[u8]) -> Result<(), ReadError> {
+        let Some(version) = self.version.filter(|version| !version.is_1_8()) else {
+            return Ok(());
+        };
+        if name.contains(&0) {
+            return Err(ReadError::Unsupported("encoding name with a NUL byte"));
+        }
+        if !crate::encoding::takes_symbol(version, bytes, name) {
+            return Err(ReadError::Unsupported(
+                "symbol whose bytes are not valid in its encoding",
+            ));
+        }
+        Ok(())
     }
 
     /// The encoding id for the name in blob `source`, and the name's shared blob if the id is custom.
@@ -844,7 +873,7 @@ impl Scratch {
 
 /// Records that a new container owes `count` more elements; errors if the open containers together
 /// owe more elements than there are bytes left.
-fn owe(owed: &mut usize, count: usize, reader: &Reader<'_, '_>) -> Result<(), ReadError> {
+const fn owe(owed: &mut usize, count: usize, reader: &Reader<'_, '_>) -> Result<(), ReadError> {
     *owed = owed.saturating_add(count);
     if *owed > reader.remaining() {
         return Err(ReadError::LengthOverflow);

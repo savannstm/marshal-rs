@@ -100,7 +100,7 @@ fn linked_string(len: u16, count: u16) -> Vec<u8> {
     bytes.extend_from_slice(&count.to_le_bytes());
     bytes.extend_from_slice(b"\"\x02");
     bytes.extend_from_slice(&len.to_le_bytes());
-    bytes.extend(core::iter::repeat(b'x').take(len.into()));
+    bytes.extend(std::iter::repeat_n(b'x', len.into()));
     for _ in 1..count {
         bytes.extend_from_slice(b"@\x06");
     }
@@ -184,13 +184,17 @@ fn comparing_a_cyclic_array_with_itself_terminates() {
 }
 
 /// A bignum of `len` bytes (a whole number of words).
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
 fn bignum_of(len: usize) -> Vec<u8> {
     assert!(len % 2 == 0 && (256..=65535).contains(&(len / 2)));
     let words = (len / 2) as u16;
     let mut bytes = HEADER.to_vec();
     bytes.extend_from_slice(b"l+\x02");
     bytes.extend_from_slice(&words.to_le_bytes());
-    bytes.extend(core::iter::repeat(0xFF).take(len));
+    bytes.extend(std::iter::repeat_n(0xFF, len));
     bytes
 }
 
@@ -453,4 +457,38 @@ fn an_explicit_binary_encoding_stays_binary() {
     let arena = load(b"\x04\x08I\"\x06a\x06:\x0dencoding\"\x0fASCII-8BIT").unwrap();
     assert_eq!(ValueRef::root(&arena).kind(), marshal_rs::Kind::Bytes);
     assert_eq!(dump(&arena), b"\x04\x08\"\x06a");
+}
+
+#[test]
+fn triple_user_class_on_identity_hash_is_unsupported() {
+    let Err(err) = load(b"\x04\x08C:\x06AC:\x06BC:\x09Hash{\x00") else {
+        panic!("expected Unsupported error");
+    };
+    assert!(matches!(err, marshal_rs::ReadError::Unsupported(_)), "{err:?}");
+}
+
+#[test]
+fn encoding_ivar_value_that_itself_has_an_ivar_tags_the_target() {
+    let tagged_enc = load(b"\x04\x08I\"\x06a\x06:\x0dencodingI\"\x0aUTF-8\x06:\x06ET").unwrap();
+    assert_eq!(
+        ValueRef::root(&tagged_enc).encoding_id(),
+        Some(marshal_rs::ENCODING_UTF_8)
+    );
+}
+
+#[test]
+fn custom_encoded_string_retagged_to_ascii_8bit_becomes_bytes() {
+    let retagged = load(b"\x04\x08I\"\x06a\x07:\x0dencoding\"\x0aBogus;\x00\"\x0fASCII-8BIT").unwrap();
+    assert_eq!(ValueRef::root(&retagged).kind(), marshal_rs::Kind::Bytes);
+    assert_eq!(retagged.custom_encoding_of(retagged.root()), None);
+}
+
+#[test]
+fn wrapped_utf8_symbol_keeps_encoding_and_round_trips() {
+    let wrapped_sym = load(b"\x04\x08I:\x06a\x06:\x06ET").unwrap();
+    assert_eq!(
+        ValueRef::root(&wrapped_sym).encoding_id(),
+        Some(marshal_rs::ENCODING_UTF_8)
+    );
+    assert_eq!(dump(&wrapped_sym), b"\x04\x08I:\x06a\x06:\x06ET");
 }

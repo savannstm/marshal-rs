@@ -1,0 +1,1 @@
+{"__type":"array","__value":[1,{"__type":"str","__encoding":"UTF-8","__value":"two"},{"__type":"float","__value":"3"},{"__type":"array","__value":[4]},{"__type":"hash","__value":[[5,6]]},{"__type":"symbol","__value":"seven"},null,true,false]}

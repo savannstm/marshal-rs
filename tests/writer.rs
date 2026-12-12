@@ -1,3 +1,7 @@
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "Closures preserve the higher-ranked writer lifetime required by check."
+)]
 use marshal_rs::wire::Tag;
 use marshal_rs::writer::{SliceSink, WriteError, Writer};
 

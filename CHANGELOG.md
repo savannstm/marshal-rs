@@ -1,3 +1,23 @@
+## 5.1.0
+
+- Added `mrs_set_panic_handler`. The `no_std` C API no longer hardcodes CPU traps on panic; without a handler, it aborts on hosted targets and spins on bare metal.
+- The `no_std` C API no longer requires `abort` on bare-metal targets.
+- Raised the minimum Rust version to 1.85.
+- Fixed: `dump` could write a non-ASCII symbol that Ruby 1.9, and `load_as` for 1.9, cannot read.
+- Fixed: an unusual wrapper around the symbol `:E` or `:encoding` made `dump` write a stream that does not load.
+- Fixed: data loaded with `load_as` for Ruby 1.8 could dump to a stream that Ruby 1.8 cannot read.
+- Fixed: `convert_to` could report success and leave a class reference the target Ruby refuses.
+- Fixed: a round trip through JSON or another `serde` format could lose a hash's compare-by-identity marker.
+- Fixed: `load_as` for Ruby 1.9 and later accepted an encoding name with a NUL byte, or one that is not a string, which Ruby refuses.
+- Fixed: `load_as` for Ruby 1.9 and later accepted a symbol whose bytes are not valid in its encoding, which Ruby refuses (2.7 takes US-ASCII, UTF-16 and UTF-32 ones).
+- Fixed: `load_as` for Ruby 2.7 and later accepted instance variables on a symbol, which Ruby refuses.
+- Fixed: `load_as` for Ruby 3.3 and later accepted an `E` that is not a boolean, or an unknown encoding name, on a class or module reference, which Ruby refuses.
+- Fixed: a symbol's encoding now comes from the last instance variable in its wrapper, as in Ruby.
+- Fixed: a four-byte integer or length past 32 bits, which Ruby reads differently on each platform, is refused instead of being read as a different number.
+- Fixed: hexadecimal float text is read as each Ruby reads it, with fractions and `p` exponents.
+- Fixed: `convert_to` now returns an error for an encoding name with a NUL byte or one that is not a string, or a symbol whose bytes are not valid in the encoding it would get, instead of writing data Ruby refuses.
+- **Breaking:** Include the C header as `#include <marshal-rs/marshal-rs.h>`; the installed `pkg-config` file supports it under custom prefixes.
+
 ## 5.0.0
 
 ### Breaking
@@ -53,7 +73,6 @@
 - Fixed slow walks over large hashes and objects through the C API.
 - Fixed C `mrs_dump` and `mrs_as_bignum_decimal` leaking a buffer when `out_len` is `NULL`.
 - Fixed C `mrs_array_len`, `mrs_hash_len` and `mrs_members_len` returning non-zero counts for other container kinds, `mrs_set_string_with_encoding` rejecting `ASCII-8BIT` (`MRS_KIND_BYTES`) strings, and a startup race in `no_std` `mrs_set_allocator`.
-- Fixed the `dump_to_json.c` example producing huge output from small files, ignoring failed allocations and dropping symbol encodings.
 
 ### WASM
 

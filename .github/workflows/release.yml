@@ -4,21 +4,29 @@ on:
   workflow_run:
     workflows: [CI]
     types: [completed]
-    branches: [master]
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 jobs:
   release:
-    # Only a push to master whose CI passed; pull requests and scheduled runs also complete CI.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
-      contains(github.event.workflow_run.head_commit.message, 'Release v')
-    runs-on: ubuntu-latest
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+      startsWith(github.event.workflow_run.head_commit.message, 'Release v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
       - name: Create tag and release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -27,8 +35,10 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          TAG=$(printf '%s\n' "$MESSAGE" | grep -oE 'Release v[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | cut -d' ' -f2)
-          [ -n "$TAG" ] || { echo "no 'Release vX.Y.Z' in the commit message"; exit 1; }
+          VERSION=$(python3 -c 'import tomllib; data = tomllib.load(open("Cargo.toml", "rb")); print(data["workspace"]["package"]["version"])')
+          SUBJECT=${MESSAGE%%$'\n'*}
+          [[ "$SUBJECT" == "Release v$VERSION" ]] || { echo "Expected release subject Release v$VERSION"; exit 1; }
+          TAG="v$VERSION"
           cat > notes.md <<'EOF'
           Prebuilt libraries are attached. Start with the README of the part you use:
 
@@ -38,7 +48,7 @@ jobs:
 
           | Archive | Contents |
           | --- | --- |
-          | `marshal-rs-x86_64-unknown-linux-gnu-std.tar.gz` | Linux x86_64 C library with `std`: `libmarshal_rs.so`, `libmarshal_rs.a`, `include/marshal-rs/marshal.h` |
+          | `marshal-rs-x86_64-unknown-linux-gnu-std.tar.gz` | Linux x86_64 C library with `std`: `libmarshal_rs.so`, `libmarshal_rs.a`, `include/marshal-rs/marshal-rs.h` |
           | `marshal-rs-x86_64-unknown-linux-gnu-nostd.tar.gz` | The same C library without `std`; the host supplies the allocator (see the C README) |
           | `marshal-rs-x86_64-pc-windows-msvc-std.tar.gz` | Windows x86_64 C library with `std`: `marshal_rs.dll`, `marshal_rs.dll.lib` (import library), `marshal_rs.lib` (static), `marshal_rs.pdb`, header |
           | `marshal-rs-x86_64-pc-windows-msvc-nostd.tar.gz` | The same Windows C library without `std`; the host supplies the allocator |
@@ -47,9 +57,10 @@ jobs:
           Each archive includes LICENSE.md. `SHA256SUMS.txt` lists the SHA-256 of each archive. All changes: [CHANGELOG.md](https://github.com/@REPO@/blob/@TAG@/CHANGELOG.md)
           EOF
           sed -i "s|@REPO@|$GH_REPO|g; s|@TAG@|$TAG|g" notes.md
-          gh release create "$TAG" --target "$SHA" --notes-file notes.md
           # The `dist-*` archives are built by the CI run that passed.
           gh run download "$RUN_ID" --pattern 'dist-*' --dir dist
           mkdir -p assets && find dist -name '*.tar.gz' -exec mv {} assets/ \;
           (cd assets && sha256sum *.tar.gz > SHA256SUMS.txt)
-          gh release upload "$TAG" assets/*
+          archives=(assets/*.tar.gz)
+          [[ "${#archives[@]}" -eq 5 && -f "${archives[0]}" ]]
+          gh release create "$TAG" --target "$SHA" --notes-file notes.md assets/*

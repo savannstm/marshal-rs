@@ -8,7 +8,7 @@
 //! marshal-rs output as well. An entry whose failure no longer happens is stale and fails the test.
 #![cfg(all(feature = "alloc", not(miri)))]
 
-use marshal_rs::{Arena, RubyVersion, ValueRef, dump, load_as, load_many, load_many_as};
+use marshal_rs::{RubyVersion, dump, load_as, load_many, load_many_as};
 use std::{
     collections::BTreeMap,
     fmt, fs,
@@ -243,64 +243,11 @@ fn convert_to_writes_what_the_target_ruby_writes() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// Every Ruby writes a float as `push_f64` does for its version, and `as_f64` reads it back.
 #[test]
-fn every_ruby_writes_floats_as_push_f64_does() {
-    let unhex = |text: &str| -> Vec<u8> {
-        text.as_bytes()
-            .chunks(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect()
-    };
-    let mut problems = Vec::new();
-    for ruby in interpreters() {
-        if ruby.msvcrt {
-            // The C runtime's `printf` rounds 17-digit text wrongly in this build, so its floats are not the ones
-            // marshal-rs writes, and its loads of them may differ too.
-            eprintln!(
-                "{}: floats are not compared, its printf rounds them wrongly",
-                ruby.version
-            );
-            continue;
-        }
-        let stdout = run(&ruby, &fixture("floats.rb"), Path::new(".")).expect("write the floats");
-        assert!(
-            stdout.trim_end().ends_with("done"),
-            "{}: floats.rb did not finish",
-            ruby.version
-        );
-        let version = conventions(ruby.version);
-        let mut differences = Vec::new();
-        for line in stdout.lines().filter(|line| line.contains(' ')) {
-            let (bits, dumped) = line.trim_end().split_once(' ').unwrap();
-            let value = f64::from_bits(u64::from_str_radix(bits, 16).unwrap());
-            let dumped = unhex(dumped);
-            let mut arena = Arena::builder_for(version);
-            let float = arena.push_f64(value);
-            arena.set_root(float);
-            let built = dump(&arena);
-            let read = ValueRef::root(&load_as(&dumped, version).unwrap()).as_f64().unwrap();
-            if built != dumped || read.to_bits() != value.to_bits() {
-                differences.push(format!(
-                    "{value:e}: built {:?}, Ruby {:?}, read {read:e}",
-                    String::from_utf8_lossy(&built[2..]),
-                    String::from_utf8_lossy(&dumped[2..])
-                ));
-            }
-        }
-        if !differences.is_empty() {
-            problems.push(format!(
-                "{}: {} floats differ, such as\n{}",
-                ruby.version,
-                differences.len(),
-                differences[..differences.len().min(8)].join("\n")
-            ));
-        }
-    }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep the complete format operation or test scenario together."
+)]
 fn every_ruby_reads_its_own_data_and_the_data_of_the_versions_below_it() {
     let rubies = interpreters();
     if rubies.is_empty() {

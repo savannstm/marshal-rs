@@ -8,12 +8,13 @@ license.workspace = true
 publish = false
 
 [package.metadata.capi.header]
-name = "marshal"
+name = "marshal-rs"
 subdirectory = "marshal-rs"
 
 [package.metadata.capi.pkg_config]
 name = "marshal-rs"
 filename = "marshal-rs"
+strip_include_path_components = 1
 
 [package.metadata.capi.library]
 name = "marshal_rs"
@@ -21,14 +22,14 @@ name = "marshal_rs"
 [lib]
 name = "marshal_rs"
 crate-type = ["cdylib", "staticlib", "rlib"]
-doctest = false
-# Shares the `marshal_rs` doc output path with the root crate; C API docs aren't published.
-doc = false
 
 [features]
 default = ["std"]
-std = ["marshal-rs/std"]
+std = ["marshal-rs-core/std"]
 capi = []
 
 [dependencies]
-marshal-rs = { path = "..", default-features = false, features = ["alloc"] }
+marshal-rs-core = { package = "marshal-rs", path = "..", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true

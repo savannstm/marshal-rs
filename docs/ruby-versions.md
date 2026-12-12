@@ -54,6 +54,7 @@ L13 depends on the platform as well: see [Platform](#platform).
 | L07 | `-Infinity`, `-nan` | -0.0 on 1.8.1, 0.0 on the others |
 | L07 | A numeric start: `1.5abc`, `1_000`, ` 1.5`, `1.`, `.5` | the number it starts with (1.5, 1, 1.5, 1, 0.5), on all |
 | L07 | `0x10` | 0.0 on 1.8, 16.0 on 1.9.2 and later |
+| L07 | `0x1.8` (a fraction without a `p` exponent) | 0.0 on 1.8; 1.5 on 1.9.2, 3.4 and later; 0.0 from 1.9.3 to 3.3 |
 | L08 | Bytes after a NUL (the mantissa tail) | **added to the value, identically on all**: `1.5\0\xff\xfe` is 1.5000000000145515 |
 | L14 | Large and tiny values, 1.8.1 only | `1e300`, `1e308` load as NaN; the largest double as Inf; `5e-324` and `2.2250738585072014e-308` as 0; `1.0000000000000001e+300` one bit high |
 
@@ -351,13 +352,17 @@ Refusals are `ReadError::Unsupported`.
 | `E` or `encoding` on an array, hash, object or struct (`X09`) | 2.7+ |
 | `K` on anything but a hash; `marshal_dump` and `_dump_data` objects are exempt, their class being unknown (`X10`) | 2.7+ |
 | `encoding` of a string or regexp that is not a string (`X11`) | 1.9+ |
+| An encoding name with a NUL byte, or an `encoding` value that cannot be a string (objects and values of your classes are let through) | 1.9+ |
+| Symbol whose bytes are not valid in its encoding (`X12`); `locale`, `external` and `filesystem` count as UTF-8 | 1.9+ |
+| Instance variable on a symbol outside its own wrapper | 2.7+ |
 
 Not enforced, since it needs the classes or a look at the text: constant lookup (non-ASCII class names), struct layout,
-`e` naming a class, invalid bytes in a symbol, the NUL that 1.8 cuts a symbol at.
+`e` naming a class, the NUL that 1.8 cuts a symbol at.
 
 Two choices differ from Ruby on purpose:
 
-- 5-byte integers of magnitude 2^30 or more keep their value in every version (`L13`; Windows builds wrap them).
+- 5-byte integers of magnitude 2^30 or more keep their value in every version (`L13`; Windows builds wrap them). One
+  past 32 bits, whether a value, a length or a link, is refused by every load, as it depends on the platform.
 - 1.9 refuses its own binary symbols (`I:…` with no ivars). `load_as` accepts them, or 1.9 files could not be read.
 
 ### Builder
@@ -381,7 +386,8 @@ Rewrites an arena to what the target Ruby writes: float text, string, symbol and
 class and module tags, and the markers the target never writes. Going from 1.8 to a later version, the caller names the
 encoding of untagged text, if any. It fails, changing nothing, on what the target cannot load or never writes with
 user data: instance variables or `extend`s on floats and bignums, instance variables on classes, modules and
-`marshal_dump` values (2.7+), empty symbols and symbols with a NUL (1.8).
+`marshal_dump` values (2.7+), empty symbols and symbols with a NUL (1.8), encoding names with a NUL and symbols whose
+bytes are not valid in the encoding they would get (1.9+).
 
 It does not convert what depends on a class: instance variable and hash order, `Time`, `Range`, `Set`, exceptions,
 `Rational`, `Complex`, `Date` and other payloads.

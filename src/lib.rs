@@ -1,5 +1,4 @@
 #![cfg_attr(not(test), no_std)]
-#![warn(clippy::all, clippy::pedantic, clippy::nursery)]
 #![cfg_attr(feature = "alloc", doc = include_str!("../README.md"))]
 
 #[cfg(feature = "alloc")]

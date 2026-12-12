@@ -44,7 +44,7 @@ impl Write for Scratch {
 
 /// The 53-bit mantissa of a finite, non-zero `value` with its top bit set, and the exponent `frexp` gives it.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-fn decompose(value: f64) -> (u64, i32) {
+const fn decompose(value: f64) -> (u64, i32) {
     let bits = value.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32;
     let fraction = bits & ((1 << 52) - 1);
@@ -58,7 +58,7 @@ fn decompose(value: f64) -> (u64, i32) {
 
 /// 2 to the power `exponent`, which is between -1022 and 1023.
 #[allow(clippy::cast_sign_loss)]
-fn pow2(exponent: i32) -> f64 {
+const fn pow2(exponent: i32) -> f64 {
     f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
@@ -270,19 +270,8 @@ fn leading_number(text: &[u8], version: RubyVersion) -> (f64, usize) {
     let mut end = start + usize::from(matches!(text.get(start), Some(b'+' | b'-')));
 
     if !version.is_1_8() && matches!(text.get(end..end + 2), Some(b"0x" | b"0X")) {
-        // shortcut: hexadecimal integers only; no Ruby writes a hexadecimal float.
-        let mut value = 0.0;
-        let mut at = end + 2;
-        while let Some(digit) = text.get(at).and_then(|&b| char::from(b).to_digit(16)) {
-            #[allow(clippy::suboptimal_flops)] // `mul_add` needs `std`
-            {
-                value = value * 16.0 + f64::from(digit);
-            }
-            at += 1;
-        }
-        if at > end + 2 {
-            return (if negative { -value } else { value }, at);
-        }
+        return hex_number(text, end + 2, version)
+            .map_or((0.0, 0), |(value, used)| (if negative { -value } else { value }, used));
     }
 
     let whole = digits_from(end);
@@ -310,6 +299,147 @@ fn leading_number(text: &[u8], version: RubyVersion) -> (f64, usize) {
         .and_then(|number| number.parse().ok())
         .unwrap_or(0.0);
     (value, end)
+}
+
+/// The magnitude Ruby's `strtod` reads from a hexadecimal number whose digits start at `at` (after `0x`), and where it
+/// ends; `None` where it reads nothing at all. A port of Ruby's code, which accumulates the digits in a double: 1.9.2's,
+/// then the one of 1.9.3 to 3.3 (a point needs a digit after it, and a fraction needs an exponent), then 3.4's.
+#[allow(clippy::suboptimal_flops)] // One rounding per operation, as in Ruby.
+fn hex_number(text: &[u8], mut at: usize, version: RubyVersion) -> Option<(f64, usize)> {
+    let digit = |at: usize| text.get(at).and_then(|&b| char::from(b).to_digit(16)).map(f64::from);
+
+    if version == RubyVersion::V1_9_2 {
+        let mut value = 0.0;
+        while let Some(d) = digit(at) {
+            value = value * 16.0 + d;
+            at += 1;
+        }
+        if text.get(at) == Some(&b'.') {
+            at += 1;
+            let mut weight = 1.0;
+            while let Some(d) = digit(at) {
+                weight /= 16.0;
+                value += weight * d;
+                at += 1;
+            }
+        }
+        if !matches!(text.get(at), Some(b'p' | b'P')) {
+            return Some((value, at));
+        }
+        let (exponent, end) = p_exponent(text, at, |_, _| false)?;
+        return Some((scale(value, exponent), end));
+    }
+
+    let lenient = version >= RubyVersion::V3_4;
+    // The digits so far, the weight of the next one, and the binary exponent of the first one.
+    let (mut value, mut weight, mut exponent) = (0.0, 1.0, -4i64);
+    if digit(at).is_none() && !(lenient && text.get(at) == Some(&b'.')) {
+        return None;
+    }
+    while text.get(at) == Some(&b'0') {
+        at += 1;
+    }
+    // Ruby 1.9.3 reads past the end of the text here; this reads zero, as later Rubies do.
+    if at == text.len() {
+        return Some((0.0, at));
+    }
+    while let Some(d) = digit(at) {
+        value += weight * d;
+        exponent += 4;
+        weight /= 16.0;
+        at += 1;
+    }
+    let point = text.get(at) == Some(&b'.');
+    if point {
+        at += 1;
+        if digit(at).is_some() {
+            if exponent < 0 {
+                while text.get(at) == Some(&b'0') {
+                    at += 1;
+                    exponent -= 4;
+                }
+            }
+            while let Some(d) = digit(at) {
+                value += weight * d;
+                weight /= 16.0;
+                at += 1;
+                if weight == 0.0 {
+                    while digit(at).is_some() {
+                        at += 1;
+                    }
+                    break;
+                }
+            }
+        } else if !lenient {
+            return None;
+        }
+    }
+    if matches!(text.get(at), Some(b'p' | b'P')) {
+        // Ruby stops reading the exponent's digits once it is past any double.
+        let (power, end) = p_exponent(text, at, |digits, sign| digits + sign * exponent > 2095)?;
+        exponent += power;
+        at = end;
+    } else if point && !lenient {
+        return None;
+    }
+    Some((scale(value, exponent), at))
+}
+
+/// The signed decimal exponent after the `p` at `at`, and where it ends; `None` if it has no digits. Digits stop
+/// counting once `stop(digits so far, sign)` says so.
+fn p_exponent(text: &[u8], mut at: usize, stop: impl Fn(i64, i64) -> bool) -> Option<(i64, usize)> {
+    at += 1;
+    let sign = match text.get(at) {
+        Some(b'+') => 1,
+        Some(b'-') => -1,
+        _ => 0,
+    };
+    at += usize::from(sign != 0);
+    let sign = if sign == 0 { 1 } else { sign };
+    if !text.get(at).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut digits = 0i64;
+    while let Some(&c) = text.get(at).filter(|c| c.is_ascii_digit()) {
+        digits = digits.saturating_mul(10).saturating_add(i64::from(c - b'0'));
+        at += 1;
+        if stop(digits, sign) {
+            while text.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+            break;
+        }
+    }
+    Some((sign * digits, at))
+}
+
+/// `value * 2^exponent` for any `exponent`, rounded once to the nearest double (ties to even), as C's `ldexp`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn scale(value: f64, exponent: i64) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    let sign = value.to_bits() & 1 << 63;
+    let (mantissa, frexp) = decompose(value);
+    // `value` is `mantissa * 2^(e - 53)`; a normal double has an `e` from -1021 to 1024.
+    let e = i64::from(frexp).saturating_add(exponent);
+    let bits = if e > 1024 {
+        f64::INFINITY.to_bits()
+    } else if e >= -1021 {
+        ((e + 1022) as u64) << 52 | (mantissa & ((1 << 52) - 1))
+    } else {
+        // Subnormal. A carry out of the rounding into bit 52 makes it the smallest normal, which the bits then say.
+        let shift = (-1021 - e) as u64;
+        if shift > 53 {
+            0
+        } else {
+            let kept = mantissa >> shift;
+            let rest = mantissa & ((1 << shift) - 1);
+            let half = 1 << (shift - 1);
+            kept + u64::from(rest > half || rest == half && kept & 1 == 1)
+        }
+    };
+    f64::from_bits(sign | bits)
 }
 
 /// `value` with the mantissa bits of `tail` in place of its low ones.

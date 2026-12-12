@@ -1,0 +1,1 @@
+{"__type":"struct","__class":"Process::Tms","__members":[["utime",{"__type":"float","__value":"0.385586"}],["stime",{"__type":"float","__value":"0.072297"}],["cutime",{"__type":"float","__value":"0"}],["cstime",{"__type":"float","__value":"0"}]]}

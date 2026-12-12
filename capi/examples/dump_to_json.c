@@ -1,6 +1,7 @@
-#include <marshal-rs/marshal.h>
 #include "yyjson/yyjson.h"
+#include <marshal-rs/marshal-rs.h>
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +19,7 @@ static uint8_t* host_alloc(size_t size, size_t align) {
     if (align <= 16) {
         return (uint8_t*)malloc(size);
     }
-#if defined(_WIN32)
+#ifdef _WIN32
     return (uint8_t*)_aligned_malloc(size, align);
 #else
     size_t rounded = (size + align - 1) & ~(align - 1);
@@ -32,7 +33,7 @@ static void host_free(uint8_t* ptr, size_t size, size_t align) {
         free(ptr);
         return;
     }
-#if defined(_WIN32)
+#ifdef _WIN32
     _aligned_free(ptr);
 #else
     free(ptr);
@@ -70,9 +71,9 @@ static bool is_ascii(const uint8_t* data, size_t len) {
 }
 
 static bool is_valid_utf8(const uint8_t* data, size_t len) {
-    size_t i = 0;
-    while (i < len) {
-        uint8_t byte = data[i];
+    size_t idx = 0;
+    while (idx < len) {
+        uint8_t byte = data[idx];
         size_t extra;
         if ((byte & 0x80) == 0x00) {
             extra = 0;
@@ -85,15 +86,15 @@ static bool is_valid_utf8(const uint8_t* data, size_t len) {
         } else {
             return false;
         }
-        if (i + extra >= len) {
+        if (idx + extra >= len) {
             return false;
         }
         for (size_t j = 1; j <= extra; j++) {
-            if ((data[i + j] & 0xC0) != 0x80) {
+            if ((data[idx + j] & 0xC0) != 0x80) {
                 return false;
             }
         }
-        i += extra + 1;
+        idx += extra + 1;
     }
     return true;
 }
@@ -114,26 +115,26 @@ static bool is_valid_utf8(const uint8_t* data, size_t len) {
 
 // Nesting deeper than this (or a self-containing value) is cut off instead of overflowing the C stack.
 // Same limit as marshal_rs::ser::MAX_NESTING on the Rust side.
-#define MAX_NESTING 256
+enum { MAX_NESTING = 256 };
 
 static yyjson_mut_val* base64_to_json(yyjson_mut_doc* doc, const uint8_t* data, size_t len) {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     charge(len);
     size_t out_len = (len + 2) / 3 * 4;
     char* text = checked_malloc(out_len + 1);
-    size_t o = 0;
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t word = (uint32_t)data[i] << 16;
-        if (i + 1 < len) {
-            word |= (uint32_t)data[i + 1] << 8;
+    size_t outIdx = 0;
+    for (size_t idx = 0; idx < len; idx += 3) {
+        uint32_t word = (uint32_t)data[idx] << 16;
+        if (idx + 1 < len) {
+            word |= (uint32_t)data[idx + 1] << 8;
         }
-        if (i + 2 < len) {
-            word |= data[i + 2];
+        if (idx + 2 < len) {
+            word |= data[idx + 2];
         }
-        text[o++] = alphabet[(word >> 18) & 63];
-        text[o++] = alphabet[(word >> 12) & 63];
-        text[o++] = i + 1 < len ? alphabet[(word >> 6) & 63] : '=';
-        text[o++] = i + 2 < len ? alphabet[word & 63] : '=';
+        text[outIdx++] = alphabet[(word >> 18) & 63];
+        text[outIdx++] = alphabet[(word >> 12) & 63];
+        text[outIdx++] = idx + 1 < len ? alphabet[(word >> 6) & 63] : '=';
+        text[outIdx++] = idx + 2 < len ? alphabet[word & 63] : '=';
     }
     yyjson_mut_val* value = yyjson_mut_strncpy(doc, text, out_len);
     free(text);
@@ -200,17 +201,23 @@ static const char* kind_name(MrsKind kind) {
             return "class";
         case MRS_KIND_MODULE:
             return "module";
-        case MRS_KIND_INVALID:
+        default:
             break;
     }
     return "unknown";
 }
 
-static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsValueId id, int depth);
+static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsValueId value_id, int depth);
 
 // `[name, value]` pairs for an object's members or a value's extra instance variables.
-static yyjson_mut_val* pair_to_json(yyjson_mut_doc* doc, const MrsArena* arena, const uint8_t* name, size_t name_len,
-                                    MrsValueId value, int depth) {
+static yyjson_mut_val* pair_to_json(
+    yyjson_mut_doc* doc,
+    const MrsArena* arena,
+    const uint8_t* name,
+    size_t name_len,
+    MrsValueId value,
+    int depth
+) {
     yyjson_mut_val* pair = yyjson_mut_arr(doc);
     yyjson_mut_arr_add_val(pair, name_to_json(doc, name, name_len));
     yyjson_mut_arr_add_val(pair, to_json(doc, arena, value, depth + 1));
@@ -218,35 +225,37 @@ static yyjson_mut_val* pair_to_json(yyjson_mut_doc* doc, const MrsArena* arena, 
 }
 
 // `__extensions` and `__ivars`, which any kind of value can have.
-static void add_extras(yyjson_mut_doc* doc, yyjson_mut_val* out, const MrsArena* arena, MrsValueId id, int depth) {
-    uint32_t extensions = mrs_extension_count(arena, id);
+static void add_extras(yyjson_mut_doc* doc, yyjson_mut_val* out, const MrsArena* arena, MrsValueId value_id, int depth) {
+    uint32_t extensions = mrs_extension_count(arena, value_id);
     if (extensions > 0) {
         yyjson_mut_val* array = yyjson_mut_arr(doc);
         for (uint32_t i = 0; i < extensions; i++) {
             const uint8_t* ptr = NULL;
             size_t len = 0;
-            if (mrs_extension_at(arena, id, i, &ptr, &len)) {
+            if (mrs_extension_at(arena, value_id, i, &ptr, &len)) {
                 yyjson_mut_arr_add_val(array, name_to_json(doc, ptr, len));
             }
         }
         yyjson_mut_obj_add_val(doc, out, "__extensions", array);
     }
-    uint32_t ivars = mrs_extra_ivar_count(arena, id);
+    uint32_t ivars = mrs_extra_ivar_count(arena, value_id);
     if (ivars > 0) {
         yyjson_mut_val* array = yyjson_mut_arr(doc);
         for (uint32_t i = 0; i < ivars; i++) {
             const uint8_t* ptr = NULL;
             size_t len = 0;
-            if (mrs_extra_ivar_name_at(arena, id, i, &ptr, &len)) {
+            if (mrs_extra_ivar_name_at(arena, value_id, i, &ptr, &len)) {
                 yyjson_mut_arr_add_val(
-                    array, pair_to_json(doc, arena, ptr, len, mrs_extra_ivar_value_at(arena, id, i), depth));
+                    array,
+                    pair_to_json(doc, arena, ptr, len, mrs_extra_ivar_value_at(arena, value_id, i), depth)
+                );
             }
         }
         yyjson_mut_obj_add_val(doc, out, "__ivars", array);
     }
 }
 
-static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsValueId id, int depth) {
+static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsValueId value_id, int depth) {
     if (depth >= MAX_NESTING) {
         fprintf(stderr, "nested too deeply (or it refers back to itself): cut off\n");
         return yyjson_mut_null(doc);
@@ -254,7 +263,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
     // What a value costs besides its text.
     charge(64);
 
-    uint8_t flags = mrs_flags(arena, id);
+    uint8_t flags = mrs_flags(arena, value_id);
 
     // A `marshal_dump` / `_dump_data` wrapper: its own class around the returned value. Everything else
     // reads through the wrapper, so this check comes first.
@@ -264,16 +273,16 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         yyjson_mut_obj_add_strncpy(doc, out, "__type", type, strlen(type));
         const uint8_t* class_ptr = NULL;
         size_t class_len = 0;
-        if (mrs_class_name(arena, id, &class_ptr, &class_len)) {
+        if (mrs_class_name(arena, value_id, &class_ptr, &class_len)) {
             add_name(doc, out, "__class", class_ptr, class_len);
         }
-        add_extras(doc, out, arena, id, depth);
-        MrsValueId body = mrs_body(arena, id);
+        add_extras(doc, out, arena, value_id, depth);
+        MrsValueId body = mrs_body(arena, value_id);
         yyjson_mut_obj_add_val(doc, out, "__value", to_json(doc, arena, body, depth + 1));
         return out;
     }
 
-    MrsKind kind = mrs_kind(arena, id);
+    MrsKind kind = mrs_kind(arena, value_id);
 
     // Trivial kinds are bare JSON primitives, as in the `serde` envelope (src/ser.rs); no reason to differ.
     if (kind == MRS_KIND_NIL || kind == MRS_KIND_INVALID) {
@@ -281,12 +290,12 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
     }
     if (kind == MRS_KIND_TRUE || kind == MRS_KIND_FALSE) {
         bool value = false;
-        mrs_as_bool(arena, id, &value);
+        mrs_as_bool(arena, value_id, &value);
         return yyjson_mut_bool(doc, value);
     }
     if (kind == MRS_KIND_FIXNUM) {
         int64_t value = 0;
-        mrs_as_i64(arena, id, &value);
+        mrs_as_i64(arena, value_id, &value);
         return yyjson_mut_int(doc, value);
     }
 
@@ -295,7 +304,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
 
     const uint8_t* class_ptr = NULL;
     size_t class_len = 0;
-    if (mrs_class_name(arena, id, &class_ptr, &class_len)) {
+    if (mrs_class_name(arena, value_id, &class_ptr, &class_len)) {
         add_name(doc, out, "__class", class_ptr, class_len);
     }
 
@@ -315,7 +324,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         }
         yyjson_mut_obj_add_val(doc, out, "__flags", names);
     }
-    add_extras(doc, out, arena, id, depth);
+    add_extras(doc, out, arena, value_id, depth);
 
     // Declared encoding of a Str/Regexp (unless the implicit ASCII-8BIT), so a consumer can transcode;
     // matches `src/ser.rs`'s `__encoding` field.
@@ -323,8 +332,8 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         uint8_t encoding_id = 0;
         const uint8_t* enc_ptr = NULL;
         size_t enc_len = 0;
-        if (mrs_encoding_id(arena, id, &encoding_id) && encoding_id != MRS_ENCODING_ASCII_8BIT &&
-            mrs_encoding_name(arena, id, &enc_ptr, &enc_len)) {
+        if (mrs_encoding_id(arena, value_id, &encoding_id) && encoding_id != MRS_ENCODING_ASCII_8BIT &&
+            mrs_encoding_name(arena, value_id, &enc_ptr, &enc_len)) {
             add_name(doc, out, "__encoding", enc_ptr, enc_len);
         }
     }
@@ -336,11 +345,14 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         uint8_t encoding_id = 0;
         const uint8_t* enc_ptr = NULL;
         size_t enc_len = 0;
-        if (mrs_as_bytes(arena, id, &ptr, &len) && mrs_encoding_id(arena, id, &encoding_id)) {
-            uint8_t usual = is_ascii(ptr, len)        ? MRS_ENCODING_US_ASCII
-                            : is_valid_utf8(ptr, len) ? MRS_ENCODING_UTF_8
-                                                      : MRS_ENCODING_ASCII_8BIT;
-            if (encoding_id != usual && mrs_encoding_name(arena, id, &enc_ptr, &enc_len)) {
+        if (mrs_as_bytes(arena, value_id, &ptr, &len) && mrs_encoding_id(arena, value_id, &encoding_id)) {
+            uint8_t usual = MRS_ENCODING_ASCII_8BIT;
+            if (is_ascii(ptr, len)) {
+                usual = MRS_ENCODING_US_ASCII;
+            } else if (is_valid_utf8(ptr, len)) {
+                usual = MRS_ENCODING_UTF_8;
+            }
+            if (encoding_id != usual && mrs_encoding_name(arena, value_id, &enc_ptr, &enc_len)) {
                 add_name(doc, out, "__encoding", enc_ptr, enc_len);
             }
         }
@@ -350,13 +362,13 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         case MRS_KIND_BIGNUM: {
             uint8_t* ptr = NULL;
             size_t len = 0;
-            if (mrs_as_bignum_decimal(arena, id, &ptr, &len)) {
+            if (mrs_as_bignum_decimal(arena, value_id, &ptr, &len)) {
                 bool negative = false;
                 const uint8_t* magnitude = NULL;
                 size_t size = 0;
                 // The conversion is quadratic, so a long bignum costs more than its length.
-                if (mrs_as_bignum_bytes(arena, id, &negative, &magnitude, &size)) {
-                    charge(size * (size / 64 + 1));
+                if (mrs_as_bignum_bytes(arena, value_id, &negative, &magnitude, &size)) {
+                    charge(size * ((size / 64) + 1));
                 }
                 yyjson_mut_obj_add_strncpy(doc, out, "__value", (const char*)ptr, len);
                 mrs_buffer_free(ptr, len);
@@ -367,10 +379,10 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         }
         case MRS_KIND_FLOAT: {
             double value = 0.0;
-            if (mrs_as_f64(arena, id, &value)) {
+            if (mrs_as_f64(arena, value_id, &value)) {
                 if (value != value) {
                     yyjson_mut_obj_add_str(doc, out, "__value", "nan");
-                } else if (value - value != 0.0) {
+                } else if (isinf(value)) {
                     yyjson_mut_obj_add_str(doc, out, "__value", value < 0.0 ? "-inf" : "inf");
                 } else {
                     yyjson_mut_obj_add_real(doc, out, "__value", value);
@@ -381,7 +393,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         case MRS_KIND_BYTES: {
             const uint8_t* ptr = NULL;
             size_t len = 0;
-            if (mrs_as_bytes(arena, id, &ptr, &len)) {
+            if (mrs_as_bytes(arena, value_id, &ptr, &len)) {
                 yyjson_mut_obj_add_val(doc, out, "__value", base64_to_json(doc, ptr, len));
             }
             break;
@@ -389,7 +401,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         case MRS_KIND_STR: {
             const uint8_t* ptr = NULL;
             size_t len = 0;
-            if (mrs_as_bytes(arena, id, &ptr, &len)) {
+            if (mrs_as_bytes(arena, value_id, &ptr, &len)) {
                 add_text_value(doc, out, ptr, len);
             }
             break;
@@ -397,7 +409,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         case MRS_KIND_SYMBOL: {
             const uint8_t* ptr = NULL;
             size_t len = 0;
-            if (mrs_as_bytes(arena, id, &ptr, &len)) {
+            if (mrs_as_bytes(arena, value_id, &ptr, &len)) {
                 add_text_value(doc, out, ptr, len);
             }
             break;
@@ -406,7 +418,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
             const uint8_t* ptr = NULL;
             size_t len = 0;
             uint8_t options = 0;
-            if (mrs_as_regexp(arena, id, &ptr, &len, &options)) {
+            if (mrs_as_regexp(arena, value_id, &ptr, &len, &options)) {
                 yyjson_mut_val* regexp = yyjson_mut_arr(doc);
                 yyjson_mut_arr_add_val(regexp, base64_to_json(doc, ptr, len));
                 yyjson_mut_arr_add_uint(doc, regexp, options);
@@ -415,10 +427,10 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
             break;
         }
         case MRS_KIND_ARRAY: {
-            uint32_t len = mrs_array_len(arena, id);
+            uint32_t len = mrs_array_len(arena, value_id);
             yyjson_mut_val* array = yyjson_mut_arr(doc);
-            for (uint32_t i = 0; i < len; i++) {
-                yyjson_mut_arr_add_val(array, to_json(doc, arena, mrs_array_get(arena, id, i), depth + 1));
+            for (uint32_t idx = 0; idx < len; idx++) {
+                yyjson_mut_arr_add_val(array, to_json(doc, arena, mrs_array_get(arena, value_id, idx), depth + 1));
             }
             yyjson_mut_obj_add_val(doc, out, "__value", array);
             break;
@@ -426,16 +438,16 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         case MRS_KIND_HASH: {
             // Represented as an array of [key, value] pairs, not a JSON object: Ruby hash keys aren't always
             // strings.
-            uint32_t len = mrs_hash_len(arena, id);
+            uint32_t len = mrs_hash_len(arena, value_id);
             yyjson_mut_val* pairs = yyjson_mut_arr(doc);
             for (uint32_t i = 0; i < len; i++) {
                 yyjson_mut_val* pair = yyjson_mut_arr(doc);
-                yyjson_mut_arr_add_val(pair, to_json(doc, arena, mrs_hash_key_at(arena, id, i), depth + 1));
-                yyjson_mut_arr_add_val(pair, to_json(doc, arena, mrs_hash_value_at(arena, id, i), depth + 1));
+                yyjson_mut_arr_add_val(pair, to_json(doc, arena, mrs_hash_key_at(arena, value_id, i), depth + 1));
+                yyjson_mut_arr_add_val(pair, to_json(doc, arena, mrs_hash_value_at(arena, value_id, i), depth + 1));
                 yyjson_mut_arr_add_val(pairs, pair);
             }
             yyjson_mut_obj_add_val(doc, out, "__value", pairs);
-            MrsValueId fallback = mrs_hash_default(arena, id);
+            MrsValueId fallback = mrs_hash_default(arena, value_id);
             if (fallback != MRS_VALUE_ID_NONE) {
                 yyjson_mut_obj_add_val(doc, out, "__default", to_json(doc, arena, fallback, depth + 1));
             }
@@ -443,14 +455,16 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         }
         case MRS_KIND_STRUCT:
         case MRS_KIND_OBJECT: {
-            uint32_t len = mrs_members_len(arena, id);
+            uint32_t len = mrs_members_len(arena, value_id);
             yyjson_mut_val* members = yyjson_mut_arr(doc);
-            for (uint32_t i = 0; i < len; i++) {
+            for (uint32_t idx = 0; idx < len; idx++) {
                 const uint8_t* name_ptr = NULL;
                 size_t name_len = 0;
-                if (mrs_member_name_at(arena, id, i, &name_ptr, &name_len)) {
-                    yyjson_mut_arr_add_val(members, pair_to_json(doc, arena, name_ptr, name_len,
-                                                                 mrs_member_value_at(arena, id, i), depth));
+                if (mrs_member_name_at(arena, value_id, idx, &name_ptr, &name_len)) {
+                    yyjson_mut_arr_add_val(
+                        members,
+                        pair_to_json(doc, arena, name_ptr, name_len, mrs_member_value_at(arena, value_id, idx), depth)
+                    );
                 }
             }
             yyjson_mut_obj_add_val(doc, out, "__members", members);
@@ -460,7 +474,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         case MRS_KIND_MODULE: {
             const uint8_t* ptr = NULL;
             size_t len = 0;
-            if (mrs_as_path(arena, id, &ptr, &len)) {
+            if (mrs_as_path(arena, value_id, &ptr, &len)) {
                 add_text_value(doc, out, ptr, len);
             }
             break;
@@ -513,7 +527,7 @@ int main(int argc, char** argv) {
     }
 
     size_t expanded = (size_t)size > SIZE_MAX / 128 ? SIZE_MAX : (size_t)size * 128;
-    budget = expanded > (1u << 24) ? expanded : (1u << 24);
+    budget = expanded > (1U << 24) ? expanded : (1U << 24);
 
     yyjson_mut_doc* doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val* root = to_json(doc, arena, mrs_root(arena), 0);
@@ -521,9 +535,9 @@ int main(int argc, char** argv) {
     mrs_arena_free(arena);
 
     yyjson_write_err write_error;
-    bool ok = yyjson_mut_write_file(argv[2], doc, 0, NULL, &write_error);
+    bool success = yyjson_mut_write_file(argv[2], doc, 0, NULL, &write_error);
     yyjson_mut_doc_free(doc);
-    if (!ok) {
+    if (!success) {
         fprintf(stderr, "failed to write %s: %s\n", argv[2], write_error.msg);
         free(bytes);
         return 1;

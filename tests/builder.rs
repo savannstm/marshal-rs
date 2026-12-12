@@ -75,6 +75,10 @@ fn symbols_pushed_after_into_owned_reuse_the_loaded_ones() {
 }
 
 #[test]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
 fn builder_refuses_values_ruby_would_not_read_back() {
     let mut arena = Arena::builder();
     // The first id past the encoding table.
@@ -429,6 +433,10 @@ fn is_found_as_key(stored: Build, probe: Build) -> bool {
     ValueRef::root(&arena).lookup(ValueRef::new(&other, wanted)).is_some()
 }
 
+#[allow(
+    clippy::tuple_array_conversions,
+    reason = "Named values explain the individual fixture elements."
+)]
 fn one_and_symbol(arena: &mut Arena<'static>) -> marshal_rs::ValueId {
     let (one, symbol) = (arena.push_fixnum(1), arena.push_symbol(b"s".to_vec()));
     arena.push_array(&[one, symbol]).unwrap()
@@ -869,8 +877,12 @@ fn class_and_identity_setters_edit_a_wrappers_body_and_empty_encoding_is_refused
     let hash = arena.push_hash(&[], None).unwrap();
     let wrapped_hash = arena.push_user_marshal(b"Wrap".to_vec(), hash).unwrap();
     assert!(arena.set_user_class(wrapped_hash, b"MyHash".to_vec()));
+    assert_eq!(ValueRef::new(&arena, hash).class_name(), Some(&b"MyHash"[..]));
     assert!(arena.set_compare_by_identity(wrapped_hash));
+    assert!(ValueRef::new(&arena, hash).compare_by_identity());
     assert!(arena.clear_user_class(wrapped_hash));
+    assert_eq!(ValueRef::new(&arena, hash).class_name(), None);
+    assert!(!ValueRef::new(&arena, hash).compare_by_identity());
 
     let bytes = arena.push_bytes(b"raw".to_vec());
     let wrapped_bytes = arena.push_data(b"Wrap".to_vec(), bytes).unwrap();

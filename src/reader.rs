@@ -30,7 +30,7 @@ pub struct FixedSymbolTable<'b> {
 
 impl<'b> FixedSymbolTable<'b> {
     #[must_use]
-    pub fn new(slots: &'b mut [Span]) -> Self {
+    pub const fn new(slots: &'b mut [Span]) -> Self {
         Self { slots, len: 0 }
     }
 }
@@ -267,7 +267,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// sign byte, negative instance variable counts (read as none), and the symbols that Ruby refuses. Without
     /// this, any sign byte but `+` is negative and a negative count is an error.
     #[inline]
-    pub fn set_version(&mut self, version: RubyVersion) {
+    pub const fn set_version(&mut self, version: RubyVersion) {
         self.version = Some(version);
     }
 
@@ -296,7 +296,7 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// Whether the symbol the last token resolved was inside a `TYPE_IVAR` with no instance variables, as Ruby 1.9
-    /// writes a binary symbol.
+    /// writes a binary symbol, or inside any `TYPE_IVAR` if it is not ASCII.
     #[inline]
     #[must_use]
     pub const fn last_symbol_wrapped(&self) -> bool {
@@ -335,7 +335,15 @@ impl<'a, 'b> Reader<'a, 'b> {
         let lead = self.read_byte()? as i8;
         let tail_len = wire::packed_int_tail_len(lead);
         let tail = self.read_bytes(tail_len)?;
-        Ok(wire::decode_int(lead, tail))
+        let value = wire::decode_int(lead, tail);
+        // Four bytes whose sign disagrees with the lead's go past 32 bits. Ruby reads them into a C `long`, which is
+        // 64 bits on Linux and macOS and 32 on Windows, so the value depends on the platform.
+        if lead == 4 && value < 0 || lead == -4 && value >= 0 {
+            return Err(ReadError::Unsupported(
+                "a four-byte integer past 32 bits, which Ruby reads differently on each platform",
+            ));
+        }
+        Ok(value)
     }
 
     /// Reads a non-negative length that must fit in the remaining input, so a hostile length never reaches `with_capacity`.
@@ -411,11 +419,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         let tag = self.read_tag()?;
         if tag != Tag::Ivar {
             let bytes = self.read_symbol_body(tag)?;
-            if tag == Tag::Symbol && self.version.is_some_and(RubyVersion::is_1_9) && !bytes.is_ascii() {
-                return Err(ReadError::Unsupported(
-                    "Ruby 1.9 cannot read a non-ASCII symbol with no encoding",
-                ));
-            }
+            self.check_bare(tag, bytes)?;
             return Ok(bytes);
         }
         let inner = self.read_tag()?;
@@ -426,6 +430,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         for _ in 0..count {
             let name_tag = self.read_tag()?;
             let name = self.read_symbol_body(name_tag)?;
+            self.check_bare(name_tag, name)?;
             // Ruby 2.7 and later freeze symbols, and 1.9 cannot set the encoding of one it already made.
             if inner == Tag::SymLink {
                 let refused = self.version.is_some_and(|version| {
@@ -437,14 +442,26 @@ impl<'a, 'b> Reader<'a, 'b> {
                     ));
                 }
             }
+            // Ruby 1.9 and later look an encoding name up as a C string, which must be a string without a NUL.
+            let c_string = self.version.is_some_and(|version| !version.is_1_8());
             encoding = match (self.read_tag()?, name) {
                 (Tag::True, b"E") => SymbolEncoding::Utf8,
                 (Tag::False, b"E") => SymbolEncoding::UsAscii,
-                (Tag::String, b"encoding") => SymbolEncoding::Named(self.read_chunk()?),
+                (Tag::String, b"encoding") => {
+                    let name = self.read_chunk()?;
+                    if c_string && name.contains(&0) {
+                        return Err(ReadError::Unsupported("encoding name with a NUL byte"));
+                    }
+                    SymbolEncoding::Named(name)
+                }
                 (Tag::Link, b"encoding") => SymbolEncoding::NamedLink(self.read_index()?),
-                // Any other flag-like value is dropped. Anything else is an object that would take a slot in
-                // the object-link table, which this reader does not track.
-                (Tag::True | Tag::False | Tag::Nil, _) => encoding,
+                (Tag::True | Tag::False | Tag::Nil, b"encoding") if c_string => {
+                    return Err(ReadError::Unsupported("encoding name that is not a string"));
+                }
+                // Any other flag-like value is dropped, and so is the encoding before it: Ruby takes the encoding
+                // from the last instance variable only. Anything else is an object that would take a slot in the
+                // object-link table, which this reader does not track.
+                (Tag::True | Tag::False | Tag::Nil, _) => SymbolEncoding::Bare,
                 _ => {
                     return Err(ReadError::Unsupported(
                         "symbol with an instance variable other than its encoding",
@@ -454,8 +471,19 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
         self.last_symbol = symbol;
         self.last_encoding = encoding;
-        self.last_wrapped = count == 0;
+        // A non-ASCII symbol keeps its wrapper even if nothing in it gave an encoding: Ruby 1.9 cannot read it bare.
+        self.last_wrapped = count == 0 || !bytes.is_ascii();
         Ok(bytes)
+    }
+
+    /// Refuses a new symbol written without a wrapper if the version cannot read it that way.
+    fn check_bare(&self, tag: Tag, bytes: &[u8]) -> Result<(), ReadError> {
+        if tag == Tag::Symbol && self.version.is_some_and(RubyVersion::is_1_9) && !bytes.is_ascii() {
+            return Err(ReadError::Unsupported(
+                "Ruby 1.9 cannot read a non-ASCII symbol with no encoding",
+            ));
+        }
+        Ok(())
     }
 
     /// Reads the rest of a `Symbol`/`SymLink` whose `tag` was already read.

@@ -1,11 +1,62 @@
-#![no_main]
 //! Drives the builder and mutation API with arbitrary ids, indexes and kinds: whatever it accepts must
-//! dump, and the dump must load again and dump to the same bytes.
-use libfuzzer_sys::fuzz_target;
-use marshal_rs::{Arena, dump, load};
+//! dump, and the dump must load again and dump to the same bytes. Also round-trips the bignum conversions.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
+#![allow(
+    clippy::cast_possible_wrap,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
+use marshal_rs::bignum::{decimal_to_le_bytes, le_bytes_to_decimal};
+use marshal_rs::{Arena, RubyVersion, dump, load, load_as};
 
-fuzz_target!(|data: &[u8]| {
+const VERSIONS: [RubyVersion; 8] = [
+    RubyVersion::V1_8_1,
+    RubyVersion::V1_8_7,
+    RubyVersion::V1_9_2,
+    RubyVersion::V1_9_3,
+    RubyVersion::V2_7,
+    RubyVersion::V3_3,
+    RubyVersion::V3_4,
+    RubyVersion::V4_0,
+];
+
+fn main() {
+    afl::fuzz!(|data: &[u8]| {
+        bignum(data);
+        build(data);
+    });
+}
+
+fn bignum(data: &[u8]) {
+    // Bytes as a magnitude and a sign. The conversion is quadratic, so longer inputs only slow the whole target down.
+    let data = &data[..data.len().min(256)];
+    if let Some((&sign, magnitude)) = data.split_first() {
+        let text = le_bytes_to_decimal(sign & 1 == 1, magnitude);
+
+        if let Some((_, back)) = decimal_to_le_bytes(&text) {
+            let (mut trimmed, mut original) = (back.as_slice(), magnitude);
+            while let [rest @ .., 0] = trimmed {
+                trimmed = rest;
+            }
+            while let [rest @ .., 0] = original {
+                original = rest;
+            }
+            assert!(trimmed == original);
+        }
+    }
+
+    // And text as a decimal.
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = decimal_to_le_bytes(text);
+    }
+}
+
+fn build(data: &[u8]) {
     let mut arena = Arena::builder();
+    // The Ruby to convert the finished arena to.
+    let mut conversion = None;
     for op in data.chunks(4) {
         let [kind, a, b, c] = [
             op[0],
@@ -16,7 +67,7 @@ fuzz_target!(|data: &[u8]| {
         // Ids are small on purpose, so most of them are real nodes and some are not.
         let (a, b, c) = (u32::from(a) % 24, u32::from(b) % 24, u32::from(c) % 24);
         let name = vec![b'A' + (a % 4) as u8];
-        match kind % 55 {
+        match kind % 60 {
             0 => drop(arena.push_nil()),
             1 => drop(arena.push_fixnum(a as i32 - 12)),
             2 => drop(arena.push_bytes(name)),
@@ -77,6 +128,17 @@ fuzz_target!(|data: &[u8]| {
             52 => drop(arena.take_module_path(a)),
             53 => drop(arena.push_symbol_with_encoding(name, c as u8)),
             54 => drop(arena.push_str_with_encoding(name, c as u8)),
+            // Any bit pattern, so NaN, infinities, subnormals and huge exponents all get formatted.
+            55 => drop(arena.push_f64(f64::from(f32::from_bits(u32::from_le_bytes([
+                op[0],
+                *op.get(1).unwrap_or(&0),
+                *op.get(2).unwrap_or(&0),
+                *op.get(3).unwrap_or(&0),
+            ]))))),
+            56 => drop(arena.set_compare_by_identity(a)),
+            57 => conversion = Some((VERSIONS[a as usize % 8], (b % 2 == 0).then_some(&b"UTF-8"[..]))),
+            58 => arena = arena.into_owned(),
+            59 => drop(arena.set_str_with_encoding(a, name, c as u8)),
             _ => drop(arena.set_root(a)),
         }
     }
@@ -84,4 +146,11 @@ fuzz_target!(|data: &[u8]| {
     let first = dump(&arena);
     let reloaded = load(&first).expect("own output must load");
     assert!(dump(&reloaded) == first, "dump is not stable");
-});
+    drop(reloaded);
+
+    if let Some((target, untagged)) = conversion
+        && arena.convert_to(target, untagged).is_ok()
+    {
+        load_as(&dump(&arena), target).expect("converted output must load as that Ruby");
+    }
+}

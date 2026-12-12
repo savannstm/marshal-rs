@@ -313,3 +313,13 @@ fn an_integer_beyond_64_bits_in_a_buffered_envelope_is_an_error_that_says_what_w
         "{error}"
     );
 }
+
+#[test]
+fn cbor_float_envelope_accepts_byte_string_value() {
+    let value = ciborium::Value::Map(vec![
+        (text("__type"), text("float")),
+        (text("__value"), ciborium::Value::Bytes(b"1.5".to_vec())),
+    ]);
+    let arena: Arena<'static> = value.deserialized().expect("CBOR float with byte string loads");
+    assert_eq!(ValueRef::root(&arena).as_f64(), Some(1.5));
+}

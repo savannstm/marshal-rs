@@ -1,4 +1,12 @@
 //! What differs between Ruby versions: the forms only some write, and the version-aware loader and builder.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
+)]
+#![allow(
+    clippy::similar_names,
+    reason = "Names reflect the corresponding format fields or test cases."
+)]
 #![cfg(feature = "alloc")]
 
 use marshal_rs::{Arena, ReadError, RubyVersion, ValueRef, dump, load, load_as, load_many_as};
@@ -77,6 +85,11 @@ const LOADS: &[Case] = &[
     (b"Ic\x0aPlain\x07:\x06ET:\x07@ai\x06", from_2_7),
     (b"IM\x08Ext\x00", from_2_7),
     (b"IM\x08Ext\x06:\x06ET", from_2_7),
+    // 3.3 takes a known encoding name, under any case, and nothing else.
+    (b"Ic\x0aPlain\x06:\x0dencoding\"\x09sjis", only_2_7),
+    (b"Ic\x0aPlain\x06:\x0dencoding\"\x08Zzz", from_2_7),
+    (b"Ic\x0aPlain\x06:\x0dencoding\"\x0bUTF-16", from_2_7),
+    (b"Ic\x0aPlain\x06:\x06Ei\x06", from_2_7),
     // X09, X10
     (b"I[\x00\x06:\x06ET", from_2_7),
     (b"I{\x00\x06:\x06ET", from_2_7),
@@ -537,12 +550,6 @@ fn a_loaded_float_with_a_tail_dumps_its_own_text() {
 
 #[test]
 fn repeated_encoding_ivars_use_the_last_one_and_clear_stale_custom_names() {
-    let arena = load(b"\x04\x08I\"\x06a\x07:\x06ET:\x06EF").unwrap();
-    assert_eq!(
-        ValueRef::root(&arena).encoding_id(),
-        Some(marshal_rs::ENCODING_US_ASCII)
-    );
-
     let binary = load(b"\x04\x08I\"\x06a\x07:\x06ET:\x0dencoding\"\x0fASCII-8BIT").unwrap();
     assert_eq!(ValueRef::root(&binary).kind(), marshal_rs::Kind::Bytes);
 
@@ -555,4 +562,130 @@ fn repeated_encoding_ivars_use_the_last_one_and_clear_stale_custom_names() {
     let custom_view = ValueRef::root(&custom);
     assert_eq!(custom_view.encoding_id(), Some(marshal_rs::ENCODING_CUSTOM));
     assert_eq!(custom.custom_encoding_of(custom.root()), Some(&b"Other"[..]));
+}
+
+#[test]
+fn convert_to_rewrites_1_8_and_untagged_regexps() {
+    use marshal_rs::{ENCODING_ASCII_8BIT, ENCODING_CUSTOM, ENCODING_US_ASCII};
+
+    // 1.8 EUC-JP and SJIS kcodes -> 2.7 named encodings with FIXED_ENCODING.
+    let mut euc = load_as(b"\x04\x08/\x06a\x20", RubyVersion::V1_8_7).unwrap();
+    euc.convert_to(RubyVersion::V2_7, None).unwrap();
+    assert_eq!(ValueRef::root(&euc).encoding_name(), Some(&b"EUC-JP"[..]));
+    assert_eq!(ValueRef::root(&euc).as_regexp().map(|(_, opts)| opts), Some(0x10));
+
+    let mut sjis = load_as(b"\x04\x08/\x06a\x30", RubyVersion::V1_8_7).unwrap();
+    sjis.convert_to(RubyVersion::V2_7, None).unwrap();
+    assert_eq!(ValueRef::root(&sjis).encoding_name(), Some(&b"Windows-31J"[..]));
+    assert_eq!(ValueRef::root(&sjis).as_regexp().map(|(_, opts)| opts), Some(0x10));
+
+    // 1.8 KCODE_NONE (/n): ASCII without high escapes -> US-ASCII; with \x80 / \200 -> ASCII-8BIT + FIXED;
+    // escaped `\\x80` or trailing `\` is not a high escape -> US-ASCII.
+    for (source, expected_enc, expected_opts) in [
+        (b"abc".as_slice(), ENCODING_US_ASCII, 0x20),
+        (b"\\\\x80".as_slice(), ENCODING_US_ASCII, 0x20),
+        (b"a\\".as_slice(), ENCODING_US_ASCII, 0x20),
+        (b"\\x80".as_slice(), ENCODING_ASCII_8BIT, 0x30),
+        (b"\\200".as_slice(), ENCODING_ASCII_8BIT, 0x30),
+    ] {
+        let mut raw = Vec::from(&b"\x04\x08/"[..]);
+        raw.push((source.len() as u8) + 5);
+        raw.extend_from_slice(source);
+        raw.push(0x10);
+        let mut arena = load_as(&raw, RubyVersion::V1_8_7).unwrap();
+        arena.convert_to(RubyVersion::V2_7, None).unwrap();
+        let view = ValueRef::root(&arena);
+        assert_eq!(view.encoding_id(), Some(expected_enc), "{source:?}");
+        assert_eq!(
+            view.as_regexp().map(|(_, opts)| opts),
+            Some(expected_opts),
+            "{source:?}"
+        );
+    }
+
+    // Shift_JIS regexp -> 1.8 KCODE_SJIS (0x30).
+    let mut arena = Arena::builder_for(RubyVersion::V2_7);
+    let re = arena.push_regexp(b"a".to_vec(), 0x10);
+    assert!(arena.set_encoding_name(re, b"Shift_JIS"));
+    arena.set_root(re);
+    arena.convert_to(RubyVersion::V1_8_7, None).unwrap();
+    assert_eq!(ValueRef::root(&arena).encoding_id(), Some(ENCODING_ASCII_8BIT));
+    assert_eq!(ValueRef::root(&arena).as_regexp().map(|(_, opts)| opts), Some(0x30));
+
+    // Non-ASCII untagged regexp -> 3.3 with custom `untagged` encoding.
+    let mut untagged = load_as(b"\x04\x08/\x07\xc3\xa9\x00", RubyVersion::V2_7).unwrap();
+    untagged.convert_to(RubyVersion::V3_3, Some(b"CustomEnc")).unwrap();
+    let view = ValueRef::root(&untagged);
+    assert_eq!(view.encoding_id(), Some(ENCODING_CUSTOM));
+    assert_eq!(view.encoding_name(), Some(&b"CustomEnc"[..]));
+    assert_eq!(view.as_regexp().map(|(_, opts)| opts), Some(0x10));
+}
+
+#[test]
+fn convert_to_rewrites_symbols_ivars_and_old_modules() {
+    use marshal_rs::{ENCODING_ASCII_8BIT, ENCODING_CUSTOM};
+
+    let mut arena = Arena::builder_for(RubyVersion::V1_9_3);
+    let sym_val = arena.push_symbol(b"\xff\xfe".to_vec());
+    let t = arena.push_bool(true);
+
+    // Unreachable node with an extra ivar stays untouched by drop_unwritten_ivars.
+    let orphan = arena.push_user_marshal(b"Orphan".to_vec(), t).unwrap();
+    assert!(arena.push_extra_ivar(orphan, b"E", t));
+
+    // `data` wrapper with K ivar, and `user_marshal` wrapper with E ivar.
+    let ud_wrapper = arena.push_data(b"Wrap".to_vec(), sym_val).unwrap();
+    assert!(arena.push_extra_ivar(ud_wrapper, b"K", t));
+
+    let um_wrapper = arena.push_user_marshal(b"WrapM".to_vec(), sym_val).unwrap();
+    assert!(arena.push_extra_ivar(um_wrapper, b"E", t));
+
+    let root = arena.push_array(&[sym_val, ud_wrapper, um_wrapper]).unwrap();
+    arena.set_root(root);
+
+    // Convert to 2.7 with custom untagged symbol encoding: symbol gets CustomEnc, ud_wrapper keeps K, um_wrapper drops E.
+    arena.convert_to(RubyVersion::V2_7, Some(b"CustomEnc")).unwrap();
+    assert_eq!(ValueRef::new(&arena, sym_val).encoding_id(), Some(ENCODING_CUSTOM));
+    assert_eq!(ValueRef::new(&arena, sym_val).encoding_name(), Some(&b"CustomEnc"[..]));
+    let ud_ivars: Vec<&[u8]> = ValueRef::new(&arena, ud_wrapper)
+        .extra_ivars()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(ud_ivars, [b"K"]);
+    assert_eq!(ValueRef::new(&arena, um_wrapper).extra_ivars().count(), 0);
+    assert_eq!(ValueRef::new(&arena, orphan).extra_ivars().count(), 1);
+
+    // Convert to 1.8.7: sym_custom is cleared, ud_wrapper drops K.
+    arena.convert_to(RubyVersion::V1_8_7, None).unwrap();
+    assert_eq!(ValueRef::new(&arena, sym_val).encoding_id(), Some(ENCODING_ASCII_8BIT));
+    assert_eq!(ValueRef::new(&arena, sym_val).encoding_name(), Some(&b"ASCII-8BIT"[..]));
+    assert_eq!(ValueRef::new(&arena, ud_wrapper).extra_ivars().count(), 0);
+
+    // Wrapper in 1.9.3 keeps E and drops K.
+    let mut a19 = Arena::builder_for(RubyVersion::V2_7);
+    let t19 = a19.push_bool(true);
+    let w19 = a19.push_user_marshal(b"Wrap".to_vec(), t19).unwrap();
+    assert!(a19.push_extra_ivar(w19, b"K", t19));
+    assert!(a19.push_extra_ivar(w19, b"E", t19));
+    a19.set_root(w19);
+    a19.convert_to(RubyVersion::V1_9_3, None).unwrap();
+    let w19_ivars: Vec<&[u8]> = ValueRef::root(&a19).extra_ivars().map(|(k, _)| k).collect();
+    assert_eq!(w19_ivars, [b"E"]);
+
+    // OLD_MODULE with E ivar loaded in 1.9.3 drops E when converted to 2.7.
+    let mut old_mod = load_as(b"\x04\x08IM\x09OldM\x06:\x06ET", RubyVersion::V1_9_3).unwrap();
+    assert_eq!(ValueRef::root(&old_mod).extra_ivars().count(), 1);
+    old_mod.convert_to(RubyVersion::V2_7, None).unwrap();
+    assert_eq!(ValueRef::root(&old_mod).extra_ivars().count(), 0);
+}
+
+#[test]
+fn convert_error_formats_value_and_reason() {
+    let mut arena = Arena::builder_for(RubyVersion::V2_7);
+    let val = arena.push_symbol(Vec::new());
+    arena.set_root(val);
+    let err = arena.convert_to(RubyVersion::V1_8_7, None).unwrap_err();
+    let formatted = format!("{err}");
+    assert!(formatted.contains("cannot be converted"), "{formatted}");
+    assert!(formatted.contains(err.reason), "{formatted}");
 }

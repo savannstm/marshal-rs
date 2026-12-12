@@ -272,3 +272,77 @@ fn envelope_ivars_refuse_encoding_tags_on_textual_values() {
         assert!(serde_json::from_str::<Arena<'static>>(json).is_err(), "{json}");
     }
 }
+
+#[test]
+fn oversized_bignum_is_rejected_on_serialize() {
+    let mut arena = Arena::builder();
+    let big = arena.push_bignum(false, vec![1; 4097]);
+    arena.set_root(big);
+    assert!(
+        serde_json::to_string(&arena)
+            .unwrap_err()
+            .to_string()
+            .contains("bignum too large")
+    );
+}
+
+#[test]
+fn float_with_nul_and_mantissa_is_rejected_on_deserialize() {
+    let Err(err) = from_json(r#"{"__type":"float","__value":"1.5\u0000a","mantissa":[1]}"#) else {
+        panic!("expected error");
+    };
+    let err = err.to_string();
+    assert!(err.contains("NUL"), "{err}");
+}
+
+#[test]
+fn envelope_flag_and_field_combinations_are_validated() {
+    for (json, expected) in [
+        (
+            r#"{"__type":"symbol","__flags":["user_class"],"__class":"Foo","__value":"a"}"#,
+            r#""user_class" is only valid on"#,
+        ),
+        (
+            r#"{"__type":"str","__flags":["user_class"],"__value":"a"}"#,
+            r#"need a "__class""#,
+        ),
+        (
+            r#"{"__type":"hash","__flags":["identity"],"__value":[]}"#,
+            r#""identity" needs "user_class" on a "hash""#,
+        ),
+        (
+            r#"{"__type":"array","__default":1,"__value":[]}"#,
+            r#""__default" is only valid on a "hash""#,
+        ),
+        (
+            r#"{"__type":"bytes","__encoding":"UTF-8","__value":"YQ=="}"#,
+            r#""__encoding" is only valid on"#,
+        ),
+        (
+            r#"{"__type":"class","__flags":["old_module"],"__value":"C"}"#,
+            r#""old_module" is only valid on a "module""#,
+        ),
+        (
+            r#"{"__type":"str","mantissa":[1],"__value":"a"}"#,
+            r#""mantissa" is only valid on a "float""#,
+        ),
+        (
+            r#"{"__type":"symbol","__class":"C","__value":"a"}"#,
+            r#"needs the "user_class" or "user_defined" flag"#,
+        ),
+        (
+            r#"{"__type":"symbol","__value":"a","__extensions":["Ext"]}"#,
+            r#"cannot have "__extensions""#,
+        ),
+        (
+            r#"{"__type":"symbol","__value":"a","__ivars":[["@a",1]]}"#,
+            r#"cannot have "__ivars""#,
+        ),
+    ] {
+        let Err(err) = from_json(json) else {
+            panic!("expected error for {json}");
+        };
+        let err = err.to_string();
+        assert!(err.contains(expected), "{json}: {err}");
+    }
+}

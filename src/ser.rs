@@ -818,8 +818,11 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 
             if user_class {
                 let class = class.ok_or_else(|| de::Error::custom(NEEDS_CLASS))?;
-                if !arena.set_user_class_sym(id, class) || (identity && !arena.set_compare_by_identity(id)) {
+                if !arena.set_user_class_sym(id, class) {
                     return Err(de::Error::custom(INVALID_ID));
+                }
+                if identity {
+                    arena.mark_identity_subclass(id);
                 }
             }
             if user_defined {

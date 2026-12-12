@@ -1,5 +1,5 @@
 //! Low-level, allocation-free Marshal byte emission. The mirror of [`crate::reader::Reader`];
-//! it does no symbol or object-link deduplication (that is [`mod@crate::dump`]'s job).
+//! it does no symbol or object-link deduplication (that is `dump`'s job).
 
 use crate::wire::{self, Tag};
 use core::fmt;
@@ -34,7 +34,7 @@ pub struct SliceSink<'a> {
 
 impl<'a> SliceSink<'a> {
     #[must_use]
-    pub fn new(buf: &'a mut [u8]) -> Self {
+    pub const fn new(buf: &'a mut [u8]) -> Self {
         Self { buf, len: 0 }
     }
 

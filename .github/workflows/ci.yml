@@ -2,21 +2,21 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: ['**']
   pull_request:
   workflow_dispatch:
   schedule:
-    # Weekly, so the fuzz jobs run for 60 minutes each instead of the 60 seconds of a normal run.
-    - cron: "17 3 * * 1"
+    - cron: "17 3 * * 1,4"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  NIGHTLY: nightly-2026-12-05
   CARGO_TERM_COLOR: always
   # A missing Ruby fails the fixture and matrix tests. Jobs without the old Rubies opt out of them here; the Ruby jobs override it.
   MARSHAL_SKIP_RUBIES: "1.8.1,1.8.7,1.9.2,1.9.3,2.7,3.3,3.4,matrix"
@@ -30,24 +30,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # The release workflow tags from the commit message alone, and runs only if CI passes.
       - name: Release version matches Cargo.toml
-        if: github.event_name == 'push' && contains(github.event.head_commit.message, 'Release v')
+        if: github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Release v')
         env:
           MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          TAG=$(printf '%s\n' "$MESSAGE" | grep -oE 'Release v[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | cut -d' ' -f2)
-          grep -qxF "version = \"${TAG#v}\"" Cargo.toml || { echo "Cargo.toml version doesn't match '$TAG'"; exit 1; }
-      - uses: dtolnay/rust-toolchain@stable
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          SUBJECT=${MESSAGE%%$'\n'*}
+          [[ "$SUBJECT" == "Release v$VERSION" ]] || { echo "Expected release subject Release v$VERSION"; exit 1; }
+      - uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: Check documentation
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps --workspace --all-features
+      - run: cargo package --locked -p marshal-rs
 
   test:
     name: Test (${{ matrix.os }})
@@ -61,21 +59,29 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       # The fixture tests write data with real Ruby and verify marshal-rs output with it; CI requires Ruby to be present.
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "4.0"
+      - run: cargo test --no-fail-fast --locked
       - run: cargo test --no-fail-fast --locked --all-features
       # The workspace root is the default member, so the C API's unit tests run only when named.
       - run: cargo test --no-fail-fast --locked --all-features -p marshal-rs-capi
+      - run: cargo test --no-fail-fast --locked --all-features -p marshal-rs-wasm --lib
+      - run: cargo build --locked --all-features --examples
       - run: cargo run --locked --example basic
       - name: Run YAML example
         shell: bash
         run: |
           printf '\x04\x08{\x06:\x06ai\x06' > "$RUNNER_TEMP/yaml_sample.bin"
           cargo run --locked --example yaml -- "$RUNNER_TEMP/yaml_sample.bin" "$RUNNER_TEMP/yaml_sample.yaml"
+          mkdir -p "$RUNNER_TEMP/marshal-fixtures"
+          cp "$RUNNER_TEMP/yaml_sample.bin" "$RUNNER_TEMP/marshal-fixtures/sample.rvdata2"
+          cargo run --locked --example fixture_check -- "$RUNNER_TEMP/marshal-fixtures"
           grep -q 'hash' "$RUNNER_TEMP/yaml_sample.yaml"
 
   features:
@@ -86,7 +92,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: thumbv7m-none-eabi
       - uses: Swatinem/rust-cache@v2
       # The `serde` feature enables the fixture tests, which write data with real Ruby.
       - uses: ruby/setup-ruby@v1
@@ -96,22 +105,28 @@ jobs:
       - run: cargo test --no-fail-fast --locked --no-default-features
       - run: cargo test --no-fail-fast --locked --no-default-features --features alloc
       - run: cargo test --no-fail-fast --locked --no-default-features --features serde
+      - run: cargo check --locked -p marshal-rs --no-default-features --features serde --target thumbv7m-none-eabi
+      - run: cargo build --locked -p marshal-rs-capi --lib --no-default-features --target thumbv7m-none-eabi
       - name: C library without std
         run: cargo build --locked -p marshal-rs-capi --no-default-features
 
   msrv:
-    name: MSRV (1.81)
+    name: MSRV (1.85)
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.81
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: '1.85'
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      # Libraries only: the dev-dependencies need a newer Cargo than 1.81 to even be parsed.
       - run: cargo check --locked -p marshal-rs -p marshal-rs-capi --lib --all-features
+      - run: cargo check --locked -p marshal-rs --lib --no-default-features
       - run: cargo check --locked -p marshal-rs-capi --lib --no-default-features
+      - run: cargo check --locked -p marshal-rs-wasm --lib --target wasm32-unknown-unknown
 
   c-api:
     name: C API test
@@ -121,15 +136,21 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: cbindgen
+          tool: cbindgen,cargo-c
       - run: cargo build --locked -p marshal-rs-capi --all-features
-      # The header goes under marshal-rs/ because c_api.c includes <marshal-rs/marshal.h>.
-      - run: cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal.h
+      # The header goes under marshal-rs/ because c_api.c includes <marshal-rs/marshal-rs.h>.
+      - run: cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal-rs.h
       - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/capi/c_api
+      - name: Run C17 example
+        run: |
+          cc -std=c17 -Wall -Wextra -Werror -Itarget/capi capi/examples/basic.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/basic
+          target/basic
       - run: target/capi/c_api
       - name: C API test without std (HostAlloc)
         run: |
@@ -138,11 +159,18 @@ jobs:
           target/capi/c_api_nostd
       - name: C JSON example without std (HostAlloc)
         run: |
-          cc -std=c11 -c capi/examples/yyjson/yyjson.c -o target/capi/yyjson.o
-          cc -std=c11 -Wall -Wextra -Werror -Itarget/capi -Icapi/examples capi/examples/dump_to_json.c target/capi/yyjson.o target/nostd/debug/libmarshal_rs.a -lc -o target/capi/dump_to_json
+          cc -std=c17 -c capi/examples/yyjson/yyjson.c -o target/capi/yyjson.o
+          cc -std=c17 -Wall -Wextra -Werror -Itarget/capi -Icapi/examples capi/examples/dump_to_json.c target/capi/yyjson.o target/nostd/debug/libmarshal_rs.a -lc -o target/capi/dump_to_json
           printf '\x04\x08{\x06:\x06ai\x06' > target/capi/sample.bin
           target/capi/dump_to_json target/capi/sample.bin target/capi/sample.json
           grep -q '"__type":"hash"' target/capi/sample.json
+      - name: C test against the installed library
+        run: |
+          PREFIX="$RUNNER_TEMP/capi-install"
+          cargo cinstall --locked -p marshal-rs-capi --prefix="$PREFIX" --libdir="$PREFIX/lib"
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags marshal-rs) capi/tests/c_api.c $(pkg-config --libs marshal-rs) -o "$RUNNER_TEMP/capi_installed"
+          LD_LIBRARY_PATH="$PREFIX/lib" "$RUNNER_TEMP/capi_installed"
 
   asan:
     name: AddressSanitizer
@@ -152,8 +180,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: ${{ env.NIGHTLY }}
           components: rust-src
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
@@ -176,7 +205,7 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
         run: |
           cargo build -Zbuild-std --locked --target x86_64-unknown-linux-gnu --all-features -p marshal-rs-capi
-          cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal.h
+          cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal-rs.h
           clang -std=c11 -Wall -Wextra -Werror -fsanitize=address -Itarget/capi capi/tests/c_api.c target/x86_64-unknown-linux-gnu/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/capi/c_api_asan
           target/capi/c_api_asan
           cargo build -Zbuild-std=core,alloc --locked --target x86_64-unknown-linux-gnu --no-default-features -p marshal-rs-capi --target-dir target/nostd-asan
@@ -191,8 +220,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: ${{ env.NIGHTLY }}
           components: miri
       - uses: Swatinem/rust-cache@v2
       - run: cargo miri setup
@@ -208,7 +238,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - name: Build dependencies of the Rubies
         run: sudo apt-get update && sudo apt-get install -y autoconf bison libssl-dev libyaml-dev zlib1g-dev libreadline-dev libffi-dev libgdbm-dev libncurses-dev libgdbm-compat-dev
@@ -252,7 +284,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       # setup-ruby has none of the 1.8 and 1.9 Rubies below on Windows. Each download is checked against its SHA-256.
       # 1.8.1 (RPG Maker XP's Ruby) predates RubyInstaller: this is ruby-lang.org's own Windows build.
@@ -348,11 +382,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
@@ -361,17 +399,35 @@ jobs:
       - name: Node.js tests
         shell: bash
         run: |
-          wasm-pack test --node wasm --all-features 2>&1 | tee node.log
+          wasm-pack test --node wasm --locked --all-features 2>&1 | tee node.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' node.log
       - name: Chrome tests
         shell: bash
         run: |
-          wasm-pack test --headless --chrome wasm --all-features 2>&1 | tee chrome.log
+          wasm-pack test --headless --chrome wasm --locked --all-features 2>&1 | tee chrome.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' chrome.log
+      - name: JavaScript package smoke test
+        run: |
+          wasm-pack build --release --target nodejs --out-dir pkg-node wasm --locked
+          node wasm/tests/node.mjs
+      - name: Run Node.js example
+        run: |
+          node wasm/examples/node.mjs
       - name: Release build
         run: wasm-pack build --release --target web wasm --locked
+      - name: Load browser example
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory wasm &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl --retry 5 --retry-connrefused -fsS http://127.0.0.1:8765/examples/ -o /dev/null
+          google-chrome --headless --virtual-time-budget=10000 --dump-dom http://127.0.0.1:8765/examples/ > example.html
+          grep -F '<output>[1,2,3]</output>' example.html
       - name: Package the WASM build
-        run: rm -f wasm/pkg/.gitignore && tar -czf marshal-rs-wasm.tar.gz -C wasm/pkg .
+        run: |
+          cp LICENSE.md wasm/pkg/
+          rm -f wasm/pkg/.gitignore
+          tar -czf marshal-rs-wasm.tar.gz -C wasm/pkg .
       - uses: actions/upload-artifact@v7
         with:
           name: dist-wasm
@@ -410,7 +466,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
@@ -420,7 +478,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p stage/include/marshal-rs stage/lib
-          cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output stage/include/marshal-rs/marshal.h
+          cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output stage/include/marshal-rs/marshal-rs.h
           for lib in ${{ matrix.libs }}; do cp "target/dist/$lib" stage/lib/; done
           cp LICENSE.md stage/
           tar -czf "marshal-rs-${{ matrix.target }}-${{ matrix.variant }}.tar.gz" -C stage .
@@ -431,45 +489,83 @@ jobs:
           if-no-files-found: error
 
   fuzz:
-    name: Fuzz (${{ matrix.target }})
+    if: github.event_name != 'schedule'
+    uses: ./.github/workflows/fuzz.yml
+    with:
+      seconds: 60
+
+  docs:
+    name: Rustdoc (${{ matrix.features || 'default' }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
-        target: [load, ser, de, bignum, builder, reader, capi]
+        features: ["", "--all-features", "--no-default-features", "--no-default-features --features alloc", "--no-default-features --features serde"]
+    env:
+      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --locked --no-deps --target-dir target/core-docs -p marshal-rs ${{ matrix.features }}
+      - run: cargo test --locked --doc -p marshal-rs ${{ matrix.features }}
+
+  capi-docs:
+    name: C binding docs (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "--no-default-features"]
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
         with:
-          workspaces: fuzz
-      - uses: taiki-e/install-action@v2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
         with:
-          tool: cargo-fuzz
-      # The corpus is not committed; each run continues from the previous run's corpus.
-      - uses: actions/cache@v6
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --locked --no-deps --target-dir target/capi-docs -p marshal-rs-capi ${{ matrix.features }}
+
+  wasm-docs:
+    name: Wasm binding docs (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", "--features marshal-rs/std"]
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
         with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
-      - name: Check the fuzz lockfile
-        working-directory: fuzz
-        run: cargo fetch --locked
-      - name: Seeds
-        working-directory: fuzz
-        run: cargo run --locked --example make_seeds
-      # Pull requests get a 60-second smoke run; the weekly schedule fuzzes for 60 minutes per target.
-      - name: Fuzz
-        working-directory: fuzz
-        # cargo-fuzz defaults to the musl target, which cannot build the sanitized binaries.
-        run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=${{ github.event_name == 'schedule' && 3600 || 60 }}
-      - name: Keep crashing inputs
-        if: failure()
-        uses: actions/upload-artifact@v7
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
         with:
-          name: fuzz-artifacts-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
-          if-no-files-found: ignore
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p marshal-rs-wasm ${{ matrix.features }}
+
+  tsan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      CARGO_PROFILE_DEV_PANIC: unwind
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --all-features -p marshal-rs --test serde_binary

@@ -1,6 +1,4 @@
-//! Loaded arenas are serialized to a `JsValue` within the same call, and `from_value` yields an
-//! `Arena<'static>`, so `into_owned` is never needed.
-#![warn(clippy::all, clippy::pedantic, clippy::nursery)]
+//! Arrays use a tagged object with `__type` and `__value`.
 
 use js_sys::Reflect;
 use marshal_rs::{
@@ -204,4 +202,16 @@ pub fn dump_many(
         out.extend_from_slice(&marshal(value, target, encoding.as_deref())?);
     }
     Ok(out)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::{RubyVersion, ruby_version};
+
+    #[test]
+    fn maps_binding_version_strings_to_ruby_versions() {
+        assert!(matches!(ruby_version("1.8.1"), Ok(RubyVersion::V1_8_1)));
+        assert!(matches!(ruby_version("1.9.2"), Ok(RubyVersion::V1_9_2)));
+        assert!(matches!(ruby_version("4.0"), Ok(RubyVersion::V4_0)));
+    }
 }
