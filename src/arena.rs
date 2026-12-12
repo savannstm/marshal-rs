@@ -882,11 +882,17 @@ impl Arena<'_> {
         if text.contains(&0) {
             return None;
         }
-        let mut bytes = text;
+        let mut bytes = text.clone();
         bytes.push(0);
         bytes.extend_from_slice(mantissa);
-        crate::float::parse(&bytes, self.version.unwrap_or_default()).1?;
-        Some(self.push_float_read(Cow::Owned(bytes)))
+        // An envelope does not say which Ruby read the float, and they differ in where a number ends.
+        let value = [self.version.unwrap_or_default(), RubyVersion::V1_9_2, RubyVersion::V3_3]
+            .into_iter()
+            .find_map(|version| {
+                let (value, tail) = crate::float::parse(&bytes, version);
+                tail.map(|_| value)
+            })?;
+        Some(self.push_float_value(value, Some(Cow::Owned(text)), Some(Cow::Owned(mantissa.to_vec()))))
     }
 
     /// Gives float `id` the mantissa tail `tail`, or none. A tail given here is computed, so it goes with the 17-digit

@@ -1,3 +1,7 @@
+## 5.1.1
+
+- Fixed: the JSON, YAML or other serialized form of a float loaded with `load_as` could be rejected when read back, if only that Ruby takes its mantissa bytes (`0X` as text on 1.9, for one).
+
 ## 5.1.0
 
 - Added `mrs_set_panic_handler`. The `no_std` C API no longer hardcodes CPU traps on panic; without a handler, it aborts on hosted targets and spins on bare metal.

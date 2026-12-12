@@ -290,7 +290,7 @@ checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "marshal-rs"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "ciborium",
  "criterion",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-rs-capi"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "marshal-rs",
 ]
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-rs-wasm"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "js-sys",
  "marshal-rs",

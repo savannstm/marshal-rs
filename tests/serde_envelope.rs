@@ -346,3 +346,15 @@ fn envelope_flag_and_field_combinations_are_validated() {
         assert!(err.contains(expected), "{json}: {err}");
     }
 }
+
+/// Ruby 1.9 reads `0X` as a whole number, so a mantissa follows it there and on no later Ruby.
+#[test]
+fn a_mantissa_only_an_older_ruby_takes_survives_the_envelope() {
+    let bytes = b"\x04\x08f\x0d0X\x00\x80\xff\xffom";
+    let arena = marshal_rs::load_as(bytes, marshal_rs::RubyVersion::V1_9_2).expect("loads");
+
+    let json = serde_json::to_string(&arena).expect("serializes");
+    let back: marshal_rs::Arena<'static> = serde_json::from_str(&json).expect("reads its own JSON");
+
+    assert_eq!(marshal_rs::dump(&back), bytes);
+}
