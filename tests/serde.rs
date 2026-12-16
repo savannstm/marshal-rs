@@ -1,6 +1,3 @@
-//! The serde envelope, from the JSON side: text a person or another tool wrote, and values built by hand.
-//! Everything that starts from Marshal bytes Ruby wrote is in `ruby_fixtures.rs`.
-
 use marshal_rs::{Arena, ValueRef, dump, load};
 
 fn from_json(json: &str) -> Result<Arena<'static>, serde_json::Error> {

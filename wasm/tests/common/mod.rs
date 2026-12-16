@@ -180,3 +180,28 @@ fn a_version_decides_what_loads_and_what_is_written() {
     let error = marshal_rs_wasm::dump(empty_symbol, Some("1.8.1".into()), None).unwrap_err();
     assert_eq!(get(&error, "code").as_string().as_deref(), Some("unconvertible"));
 }
+
+#[wasm_bindgen_test]
+fn token_reader_and_writer_round_trip_and_check_errors() {
+    let mut writer = marshal_rs_wasm::TokenWriter::new();
+    writer.header();
+    writer.array_header(2).unwrap();
+    writer.fixnum(1);
+    writer.symbol(b"a").unwrap();
+    assert!(writer.array_header(0x8000_0000).is_err());
+    let bytes = writer.finish();
+    assert_eq!(bytes, b"\x04\x08[\x07i\x06:\x06a");
+
+    let mut reader = marshal_rs_wasm::TokenReader::new(bytes).unwrap();
+    let arr = reader.next().unwrap();
+    assert_eq!(get(&arr, "kind").as_string().as_deref(), Some("array"));
+    let num = reader.next().unwrap();
+    assert_eq!(get(&num, "kind").as_string().as_deref(), Some("fixnum"));
+    let sym = reader.next().unwrap();
+    assert_eq!(get(&sym, "kind").as_string().as_deref(), Some("symbol"));
+
+    let err1 = reader.next().unwrap_err();
+    assert_eq!(get(&err1, "code").as_string().as_deref(), Some("unexpected_eof"));
+    let err2 = reader.next().unwrap_err();
+    assert_eq!(get(&err2, "code").as_string().as_deref(), Some("unexpected_eof"));
+}

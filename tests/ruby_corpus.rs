@@ -1,19 +1,3 @@
-//! Real Ruby 4 against marshal-rs, on fuzzing inputs. Every file in `MARSHAL_RUBY_CORPUS` (default: `fuzz/seeds`) is
-//! read every way it can be: as a Marshal stream with `load_as` for 4.0, and with `load` followed by
-//! `convert_to(V4_0)`; as JSON or CBOR through the serde envelope, followed by `convert_to(V4_0)`. Then
-//! `tests/fixtures/corpus.rb`, after defining a stand-in for every class and module a stream names, requires Ruby to:
-//!
-//! * load whatever `load_as` accepts, and read marshal-rs's dump of it as the same data (`Marshal.dump` writes the same
-//!   bytes for both);
-//! * load marshal-rs's dump after every `convert_to(V4_0)` that succeeds.
-//!
-//! marshal-rs must then dump what Ruby wrote back to the same bytes. What Ruby cannot judge is left out: `_load_data`
-//! (it needs a C class), names that are not plain constant paths or that Ruby already uses for something else, one
-//! name used as two kinds of class, regexps Ruby cannot compile, `_dump` values with instance variables whose names
-//! have no `@`, and, on Windows, fixnums past 31 bits.
-//!
-//! Failing inputs are listed, and copied to `MARSHAL_RUBY_FINDINGS` if it is set. One copied into `fuzz/seeds` stays a
-//! regression test. Needs Ruby 4 on `PATH`, unless `MARSHAL_SKIP_RUBIES` lists `4` (or `all`).
 #![cfg(not(miri))]
 
 use marshal_rs::{Arena, Kind, RubyVersion, ValueRef, dump, load, load_as};

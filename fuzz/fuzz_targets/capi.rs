@@ -1,16 +1,8 @@
 //! Drives the C ABI the way a C caller does. Loads the raw input every way there is and walks every value through the
 //! accessors, which must terminate on cyclic input, then checks that its dump loads back. Builds an arena from the
 //! input's chunks and checks the same round trip.
-use marshal_rs_capi::{
-    MRS_VALUE_ID_NONE, MrsArena, MrsValueId, mrs_arena_free, mrs_arena_list_free, mrs_arena_list_len,
-    mrs_arena_list_take, mrs_arena_new, mrs_array_get, mrs_array_len, mrs_as_bignum_bytes, mrs_as_bignum_decimal,
-    mrs_as_bool, mrs_as_bytes, mrs_as_f64, mrs_as_i64, mrs_as_path, mrs_as_regexp, mrs_body, mrs_buffer_free,
-    mrs_class_name, mrs_convert_to, mrs_dump, mrs_encoding_id, mrs_encoding_name, mrs_extension_at,
-    mrs_extension_count, mrs_extra_ivar_count, mrs_extra_ivar_name_at, mrs_extra_ivar_value_at, mrs_flags,
-    mrs_hash_default, mrs_hash_get_symbol, mrs_hash_key_at, mrs_hash_len, mrs_hash_value_at, mrs_kind, mrs_load,
-    mrs_load_as, mrs_load_many, mrs_load_many_as, mrs_member_get, mrs_member_name_at, mrs_member_value_at,
-    mrs_members_len, mrs_push_array, mrs_push_bytes, mrs_push_string, mrs_push_symbol, mrs_root, mrs_set_root,
-};
+
+use marshal_rs_capi::*;
 use std::{collections::HashSet, hint::black_box, ptr, slice};
 
 /// Copies out the dump of `arena` and frees the C buffer.
@@ -53,39 +45,39 @@ fn touch(text: *const u8, len: usize) {
 /// Cyclic input revisits ids, so each one is walked once.
 fn walk(arena: &MrsArena) {
     let mut seen = HashSet::new();
-    let mut pending = vec![mrs_root(arena)];
+    let mut pending = vec![unsafe { mrs_root(arena) }];
 
     while let Some(id) = pending.pop() {
         if id == MRS_VALUE_ID_NONE || !seen.insert(id) {
             continue;
         }
-        black_box((mrs_kind(arena, id), mrs_flags(arena, id)));
-        scalars(arena, id);
+        unsafe {
+            black_box((mrs_kind(arena, id), mrs_flags(arena, id)));
+            scalars(arena, id);
 
-        for index in 0..mrs_array_len(arena, id) {
-            pending.push(mrs_array_get(arena, id, index));
+            for index in 0..mrs_array_len(arena, id) {
+                pending.push(mrs_array_get(arena, id, index));
+            }
+            for index in 0..mrs_hash_len(arena, id) {
+                pending.push(mrs_hash_key_at(arena, id, index));
+                pending.push(mrs_hash_value_at(arena, id, index));
+            }
+            for index in 0..mrs_members_len(arena, id) {
+                lent(|name, len| mrs_member_name_at(arena, id, index, name, len));
+                pending.push(mrs_member_value_at(arena, id, index));
+            }
+            for index in 0..mrs_extra_ivar_count(arena, id) {
+                lent(|name, len| mrs_extra_ivar_name_at(arena, id, index, name, len));
+                pending.push(mrs_extra_ivar_value_at(arena, id, index));
+            }
+            for index in 0..mrs_extension_count(arena, id) {
+                lent(|name, len| mrs_extension_at(arena, id, index, name, len));
+            }
+            pending.push(mrs_hash_get_symbol(arena, id, b"a".as_ptr(), 1));
+            pending.push(mrs_member_get(arena, id, b"a".as_ptr(), 1));
+            pending.push(mrs_hash_default(arena, id));
+            pending.push(mrs_body(arena, id));
         }
-        for index in 0..mrs_hash_len(arena, id) {
-            pending.push(mrs_hash_key_at(arena, id, index));
-            pending.push(mrs_hash_value_at(arena, id, index));
-        }
-        for index in 0..mrs_members_len(arena, id) {
-            lent(|name, len| unsafe { mrs_member_name_at(arena, id, index, name, len) });
-            pending.push(mrs_member_value_at(arena, id, index));
-        }
-        for index in 0..mrs_extra_ivar_count(arena, id) {
-            lent(|name, len| unsafe { mrs_extra_ivar_name_at(arena, id, index, name, len) });
-            pending.push(mrs_extra_ivar_value_at(arena, id, index));
-        }
-        for index in 0..mrs_extension_count(arena, id) {
-            lent(|name, len| unsafe { mrs_extension_at(arena, id, index, name, len) });
-        }
-        // SAFETY: the name is a static byte string of the length passed.
-        pending.push(unsafe { mrs_hash_get_symbol(arena, id, b"a".as_ptr(), 1) });
-        // SAFETY: as above.
-        pending.push(unsafe { mrs_member_get(arena, id, b"a".as_ptr(), 1) });
-        pending.push(mrs_hash_default(arena, id));
-        pending.push(mrs_body(arena, id));
     }
 }
 
@@ -148,7 +140,7 @@ fn build(data: &[u8]) {
 
     // SAFETY: `items` is a live slice of `items.len()` ids, and `built` is the live arena.
     let root = unsafe { mrs_push_array(built, items.as_ptr(), items.len()) };
-    if root != MRS_VALUE_ID_NONE && mrs_set_root(built, root) {
+    if root != MRS_VALUE_ID_NONE && unsafe { mrs_set_root(built, root) } {
         let dumped = dump(built);
         assert_eq!(
             load_and_dump(&dumped).as_deref(),
@@ -201,10 +193,6 @@ fn versioned(data: &[u8], version: u32, target: u32) {
 }
 
 /// `mrs_load_many`: the arenas share one copy of the input, which must outlive the list they were taken from.
-#[allow(
-    clippy::option_if_let_else,
-    reason = "Explicit branches keep the operation readable."
-)]
 fn many(data: &[u8], version: Option<u32>) {
     // SAFETY: `data` is a live slice. A null `out_error` is allowed.
     let list = unsafe {
@@ -236,6 +224,52 @@ fn many(data: &[u8], version: Option<u32>) {
     }
 }
 
+/// Drives the streaming C token reader and writer on arbitrary bytes.
+fn tokens(data: &[u8]) {
+    let reader = unsafe { mrs_reader_new(data.as_ptr(), data.len(), ptr::null_mut()) };
+    if reader.is_null() {
+        return;
+    }
+    let mut out = [0u8; 256];
+    let mut writer = MrsWriter {
+        data: out.as_mut_ptr(),
+        capacity: out.len(),
+        len: 0,
+    };
+    unsafe {
+        let _ = mrs_write_header(&raw mut writer);
+        let mut token = std::mem::MaybeUninit::<MrsToken>::uninit();
+        for _ in 0..64 {
+            if !mrs_reader_next(reader, token.as_mut_ptr()) {
+                break;
+            }
+            let tok = token.assume_init();
+            match tok.kind {
+                MrsTokenKind::Fixnum => {
+                    let _ = mrs_write_fixnum(&raw mut writer, tok.value);
+                }
+                MrsTokenKind::Str => {
+                    touch(tok.data, tok.data_len);
+                    let _ = mrs_write_string(&raw mut writer, tok.data, tok.data_len);
+                }
+                MrsTokenKind::Symbol => {
+                    touch(tok.data, tok.data_len);
+                    let _ = mrs_write_symbol(&raw mut writer, tok.data, tok.data_len);
+                }
+                MrsTokenKind::BeginArray => {
+                    let _ = mrs_write_array_header(&raw mut writer, tok.count);
+                }
+                MrsTokenKind::BeginIvar => {
+                    let mut count = 0u32;
+                    let _ = mrs_reader_next_ivar_count(reader, &raw mut count);
+                }
+                _ => {}
+            }
+        }
+        mrs_reader_free(reader);
+    }
+}
+
 fn run(data: &[u8]) {
     // Options come from the last byte without consuming it, so that the input stays a plain Marshal stream.
     let options = data.last().copied().unwrap_or(0);
@@ -261,6 +295,7 @@ fn run(data: &[u8]) {
     versioned(data, version, target);
     many(data, (options & 8 != 0).then_some(version));
     build(data);
+    tokens(data);
 }
 
 fn main() {

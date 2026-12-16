@@ -9,6 +9,13 @@
 //! IDs here are this crate's own fixed table, not Ruby's internal encoding
 //! index (which isn't stable across Ruby versions). A name outside
 //! [`ENCODING_NAMES`] still round-trips correctly via [`ENCODING_CUSTOM`].
+//!
+//! ```
+//! use marshal_rs::encoding::{encoding_id, encoding_name};
+//!
+//! let id = encoding_id(b"Shift_JIS").unwrap();
+//! assert_eq!(encoding_name(id), Some(&b"Shift_JIS"[..]));
+//! ```
 
 /// Escape id: this value's encoding name isn't in [`ENCODING_NAMES`] - look
 /// it up in `Arena::custom_encodings` instead.
@@ -144,7 +151,6 @@ pub const ENCODING_NAMES: [&[u8]; 103] = [
 /// Looks up a Ruby encoding name's id in [`ENCODING_NAMES`]. `None` means
 /// "not a known name" - callers fall back to [`ENCODING_CUSTOM`] plus
 /// storing the raw name themselves.
-#[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub fn encoding_id(name: &[u8]) -> Option<u8> {
     ENCODING_NAMES.iter().position(|&n| n == name).map(|i| i as u8)

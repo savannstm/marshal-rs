@@ -1,0 +1,17 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "marshal-rs"
+dynamic = ["version"]
+requires-python = ">=3.10"
+description = "Read, build and edit Ruby Marshal graphs"
+readme = "README.md"
+license = "WTFPL"
+license-files = ["LICENSE.txt"]
+
+[tool.maturin]
+python-source = "bindings"
+module-name = "marshal_rs._native"
+profile = "python-dist"

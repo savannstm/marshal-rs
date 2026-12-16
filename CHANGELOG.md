@@ -1,3 +1,42 @@
+## 5.2.0 [Unreleased]
+
+### Added
+
+- Added Python bindings.
+- Added reader checkpoints to the Rust API.
+- Added arena symbol and blob counts to the Rust API.
+- Added `dump::dump_into` to the Rust API.
+- Added `ReaderState` accessors to the Rust API.
+
+### Changed
+
+- `Writer` avoids quadratic copying on partial sink writes.
+
+### Fixed
+
+- Retagging a non-ASCII symbol to `ASCII-8BIT` on a Ruby 1.9 arena now wraps it in an empty `TYPE_IVAR` so Ruby 1.9 and `load_as` can read the dumped stream.
+- Deeply nested `__name` / `__encoding` name objects in `serde` envelopes could overflow the stack; bare name fields now accept only plain names or `{"__base64": ...}`.
+- Float mantissa bytes were not counted against the `serde` serialization byte budget, allowing repeated links to a large mantissa tail to expand past the limit.
+- `serde` deserialization now returns an error instead of panicking on byte payloads longer than `i32::MAX`.
+- `Value.custom_encoding()` now returns custom encodings on symbols.
+
+### C API
+
+- Callers must synchronize allocator registration and panic handler changes with library use.
+- Added a token reader to the C API (`mrs_reader_*`).
+- Added a token writer to the C API (`mrs_write_*`).
+- `mrs_set_allocator` accepts one callback pair in both builds.
+- `mrs_set_allocator` returns `false` for missing callbacks or repeat calls.
+- `mrs_set_panic_handler(NULL)` restores the default without `std`.
+- Fixed `items_arg` in the C API now bounds item counts against `isize::MAX / size_of::<T>()` to prevent undefined behavior on 32-bit targets.
+- Fixed C API entry points now reject `NULL` handles, `NULL` buffers with nonzero lengths, and lengths above `i32::MAX` instead of invoking undefined behavior.
+- C API entry points validate stream headers before copying input buffers.
+
+### WASM
+
+- Added a `TokenReader` to the WASM bindings.
+- Added a `TokenWriter` to the WASM bindings.
+
 ## 5.1.1
 
 - Fixed: the JSON, YAML or other serialized form of a float loaded with `load_as` could be rejected when read back, if only that Ruby takes its mantissa bytes (`0X` as text on 1.9, for one).

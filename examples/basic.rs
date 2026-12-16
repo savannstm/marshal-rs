@@ -1,31 +1,16 @@
 use marshal_rs::{ValueRef, dump, load};
 
-fn main() {
-    // Marshal.dump({ name: "Alice", hp: 30, tags: [:hero, :fire] })
-    let bytes: Vec<u8> = vec![
-        0x04, 0x08, 0x7b, 0x08, // Hash, 3 pairs
-        0x3a, 0x09, b'n', b'a', b'm', b'e', // :name
-        0x49, 0x22, 0x0a, b'A', b'l', b'i', b'c', b'e', 0x06, 0x3a, 0x06, b'E', 0x54, // "Alice" (UTF-8 wrapped)
-        0x3a, 0x07, b'h', b'p', // :hp
-        0x69, 0x23, // 30
-        0x3a, 0x09, b't', b'a', b'g', b's', // :tags
-        0x5b, 0x07, // Array, 2 elements
-        0x3a, 0x09, b'h', b'e', b'r', b'o', // :hero
-        0x3a, 0x09, b'f', b'i', b'r', b'e', // :fire
-    ];
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Ruby Marshal.dump([1, 2, 3])
+    let bytes: &[u8] = &[0x04, 0x08, 0x5b, 0x08, 0x69, 0x06, 0x69, 0x07, 0x69, 0x08];
+    let mut arena = load(bytes)?;
+    let first = ValueRef::root(&arena).at(0).ok_or("empty array")?.id();
+    arena.set_fixnum_value(first, 42).ok_or("not a fixnum")?;
 
-    let arena = load(&bytes).expect("valid Marshal data");
-    let root = ValueRef::root(&arena);
-
-    println!("name: {:?}", root.lookup_symbol("name").and_then(|v| v.as_str()));
-    println!("hp: {:?}", root.lookup_symbol("hp").and_then(|v| v.as_i64()));
-    if let Some(tags) = root.lookup_symbol("tags") {
-        let names: Vec<_> = tags.array().filter_map(|t| t.as_symbol_bytes()).collect();
-        println!("tags: {names:?}");
-    }
-
-    // Round-trip back to Marshal bytes.
-    let re_dumped = dump(&arena);
-    assert_eq!(re_dumped, bytes);
-    println!("round-trip OK ({} bytes)", re_dumped.len());
+    let saved = dump(&arena);
+    let copy = load(&saved)?;
+    let values: Vec<_> = ValueRef::root(&copy).array().filter_map(|v| v.as_i64()).collect();
+    assert_eq!(values, [42, 2, 3]);
+    println!("{values:?}");
+    Ok(())
 }

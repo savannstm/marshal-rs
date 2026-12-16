@@ -1,4 +1,10 @@
 //! Arrays use a tagged object with `__type` and `__value`.
+//!
+//! ```js
+//! const array = api.load(Uint8Array.of(4, 8, 91, 6, 105, 6));
+//! array.__value[0] = 42;
+//! const saved = api.dump(array);
+//! ```
 
 use js_sys::Reflect;
 use marshal_rs::{
@@ -7,6 +13,9 @@ use marshal_rs::{
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
+
+mod tokens;
+pub use tokens::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
@@ -17,6 +26,7 @@ export type MarshalValue = null | boolean | number | MarshalEnvelope;
  * encoding tag is not the default one is `{ __name, __encoding }` instead. */
 export type MarshalName = string | Uint8Array | { __name: string | Uint8Array; __encoding: string | Uint8Array };
 
+/** A tagged Marshal value. Omit optional fields instead of setting them to `undefined`. */
 export interface MarshalEnvelope {
     __type:
         | "bignum" | "float" | "bytes" | "str" | "symbol" | "regexp" | "array" | "hash"
@@ -58,7 +68,6 @@ fn marshal_error(code: &str, offset: Option<usize>, message: &str) -> JsValue {
     // Setting a property on a fresh `Error` cannot fail.
     let _ = Reflect::set(&error, &"code".into(), &code.into());
     if let Some(offset) = offset {
-        #[allow(clippy::cast_precision_loss)]
         let _ = Reflect::set(&error, &"offset".into(), &JsValue::from_f64(offset as f64));
     }
     error.into()
@@ -127,7 +136,6 @@ fn ruby_version(name: &str) -> Result<RubyVersion, JsValue> {
 ///
 /// Throws a `MarshalError` if `bytes` isn't exactly one well-formed Marshal 4.8 stream, or one `version` refuses.
 #[wasm_bindgen(unchecked_return_type = "MarshalValue")]
-#[allow(clippy::needless_pass_by_value)] // wasm-bindgen takes the string by value
 pub fn load(bytes: &[u8], version: Option<String>) -> Result<JsValue, JsValue> {
     let arena = match version {
         Some(version) => marshal_rs::load_as(bytes, ruby_version(&version)?),
@@ -143,7 +151,6 @@ pub fn load(bytes: &[u8], version: Option<String>) -> Result<JsValue, JsValue> {
 ///
 /// Throws a `MarshalError` if any of the streams isn't well formed, or is one `version` refuses.
 #[wasm_bindgen(js_name = loadMany, unchecked_return_type = "MarshalValue[]")]
-#[allow(clippy::needless_pass_by_value)]
 pub fn load_many(bytes: &[u8], version: Option<String>) -> Result<Vec<JsValue>, JsValue> {
     let arenas = match version {
         Some(version) => marshal_rs::load_many_as(bytes, ruby_version(&version)?),
@@ -173,7 +180,6 @@ fn marshal(value: JsValue, target: Option<RubyVersion>, encoding: Option<&str>) 
 /// Throws a `MarshalError` if `value` isn't shaped like a `marshal-rs` envelope (`invalid_envelope`), or `version`
 /// cannot load it (`unconvertible`).
 #[wasm_bindgen]
-#[allow(clippy::needless_pass_by_value)]
 pub fn dump(
     #[wasm_bindgen(unchecked_param_type = "MarshalValue")] value: JsValue,
     version: Option<String>,
@@ -190,7 +196,6 @@ pub fn dump(
 ///
 /// As `dump`, for any of the values.
 #[wasm_bindgen(js_name = dumpMany)]
-#[allow(clippy::needless_pass_by_value)]
 pub fn dump_many(
     #[wasm_bindgen(unchecked_param_type = "MarshalValue[]")] values: Vec<JsValue>,
     version: Option<String>,

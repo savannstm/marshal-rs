@@ -1,13 +1,4 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
-#![allow(
-    clippy::cast_sign_loss,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
 #![cfg(feature = "alloc")]
-//! The read-side accessors on `Arena` itself, checked against values built with the builder.
 
 use marshal_rs::{Arena, ENCODING_ASCII_8BIT, ENCODING_CUSTOM, ENCODING_US_ASCII, ValueRef};
 

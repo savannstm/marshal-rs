@@ -1,4 +1,3 @@
-//! The builder and in-place mutation API must refuse ids and indexes that don't fit, not corrupt the arena.
 #![cfg(feature = "alloc")]
 
 use marshal_rs::{Arena, RubyVersion, ValueRef, dump, load, value::MAX_EQ_DEPTH};
@@ -75,10 +74,6 @@ fn symbols_pushed_after_into_owned_reuse_the_loaded_ones() {
 }
 
 #[test]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
 fn builder_refuses_values_ruby_would_not_read_back() {
     let mut arena = Arena::builder();
     // The first id past the encoding table.
@@ -433,10 +428,6 @@ fn is_found_as_key(stored: Build, probe: Build) -> bool {
     ValueRef::root(&arena).lookup(ValueRef::new(&other, wanted)).is_some()
 }
 
-#[allow(
-    clippy::tuple_array_conversions,
-    reason = "Named values explain the individual fixture elements."
-)]
 fn one_and_symbol(arena: &mut Arena<'static>) -> marshal_rs::ValueId {
     let (one, symbol) = (arena.push_fixnum(1), arena.push_symbol(b"s".to_vec()));
     arena.push_array(&[one, symbol]).unwrap()
@@ -889,4 +880,33 @@ fn class_and_identity_setters_edit_a_wrappers_body_and_empty_encoding_is_refused
     assert!(!arena.set_encoding_name(wrapped_bytes, b""));
     assert!(arena.set_user_defined(wrapped_bytes, b"Dumpy".to_vec()));
     assert!(marshal_rs::ValueRef::new(&arena, wrapped_bytes).is_user_defined());
+}
+
+#[test]
+fn retagging_non_ascii_symbol_to_binary_on_ruby_1_9_wraps_it() {
+    let mut arena = Arena::builder_for(RubyVersion::V1_9_3);
+    let sym = arena.push_symbol("é".as_bytes().to_vec());
+    assert!(arena.set_encoding(sym, marshal_rs::ENCODING_ASCII_8BIT));
+    assert!(arena.set_root(sym));
+    let dumped = dump(&arena);
+    let reloaded = marshal_rs::load_as(&dumped, RubyVersion::V1_9_3).expect("Ruby 1.9.3 must load retagged symbol");
+    assert_eq!(dump(&reloaded), dumped);
+}
+
+#[test]
+fn dump_into_appends_multiple_arenas() {
+    let mut first = Arena::builder();
+    let one = first.push_fixnum(1);
+    assert!(first.set_root(one));
+    let mut second = Arena::builder();
+    let two = second.push_fixnum(2);
+    assert!(second.set_root(two));
+
+    let mut combined = Vec::new();
+    marshal_rs::dump::dump_into(&first, &mut combined);
+    marshal_rs::dump::dump_into(&second, &mut combined);
+    let loaded = marshal_rs::load_many(&combined).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(ValueRef::new(&loaded[0], loaded[0].root()).as_i64(), Some(1));
+    assert_eq!(ValueRef::new(&loaded[1], loaded[1].root()).as_i64(), Some(2));
 }

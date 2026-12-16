@@ -25,11 +25,11 @@ exclude = [
 ]
 
 [workspace]
-members = [".", "capi", "fuzz", "wasm"]
+members = [".", "capi", "fuzz", "python", "wasm"]
 resolver = "3"
 
 [workspace.package]
-version = "5.1.1"
+version = "5.2.0"
 edition = "2024"
 rust-version = "1.85.0"
 authors = ["savannstm <savannstm@gmail.com>"]
@@ -48,7 +48,7 @@ default = ["std", "serde"]
 # The DOM (Arena, ValueRef, load/dump). Pulls in `alloc`.
 alloc = []
 # std::io-backed I/O. Pulls in `alloc`.
-std = ["alloc"]
+std = ["alloc", "serde?/std"]
 # Streaming Serialize/Deserialize for the arena. Pulls in `alloc`.
 serde = ["alloc", "dep:serde"]
 
@@ -80,11 +80,23 @@ name = "basic"
 required-features = ["alloc"]
 
 [[example]]
+name = "builder"
+required-features = ["alloc"]
+
+[[example]]
+name = "convert"
+required-features = ["alloc"]
+
+[[example]]
+name = "encoding"
+required-features = ["alloc"]
+
+[[example]]
 name = "fixture_check"
 required-features = ["alloc"]
 
 [[example]]
-name = "yaml"
+name = "to_json"
 required-features = ["serde"]
 
 [[bench]]
@@ -124,6 +136,14 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.python-dev]
+inherits = "dev"
+panic = "unwind"
+
+[profile.python-dist]
+inherits = "release"
+panic = "unwind"
 
 [lints]
 workspace = true

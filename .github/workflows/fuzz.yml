@@ -32,7 +32,7 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -78,9 +78,9 @@ jobs:
             ~/.cargo/bin/cargo-afl
             ~/.local/share/afl.rs
           key: afl-build-${{ env.NIGHTLY }}-${{ hashFiles('Cargo.lock', 'fuzz/fuzz.sh') }}
-      # Pushes and pull requests get a 60-second smoke run; the twice-weekly schedule fuzzes for 60 minutes per target.
+      # Pushes and pull requests get a 60-second smoke run; the twice-weekly schedule fuzzes for 3 hours per target.
       - name: Fuzz
-        run: bash fuzz/fuzz.sh ${{ matrix.target }} ${{ inputs.seconds || 3600 }}
+        run: bash fuzz/fuzz.sh ${{ matrix.target }} ${{ inputs.seconds || 10800 }}
       # Real Ruby judges what the corpus makes marshal-rs accept and write (tests/ruby_corpus.rs). The builder corpus is
       # opcodes, not data.
       - name: Compare with Ruby

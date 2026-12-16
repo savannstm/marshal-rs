@@ -2,6 +2,16 @@
 //!
 //! Builds the tree iteratively with an explicit frame stack, so deep input cannot overflow the call stack.
 //! Object links (`@n`) resolve through `Arena::resolve_link`.
+//!
+//! [`load`] reads one stream, [`load_many`] concatenated ones, and the `_as` forms follow one Ruby's rules.
+//!
+//! ```
+//! use marshal_rs::{load, load_many};
+//!
+//! assert_eq!(load(b"\x04\x080")?.len(), 1);
+//! assert_eq!(load_many(b"\x04\x080\x04\x08T")?.len(), 2);
+//! # Ok::<(), marshal_rs::ReadError>(())
+//! ```
 
 use crate::{
     arena::{Arena, Flags, Kind, Node, SymId, ValueId},
@@ -185,7 +195,7 @@ fn read_member_name<'a>(
 /// Reads tokens, pushing a [`Frame`] for each container/decorator opener
 /// encountered, until an actual leaf value (or an already-empty container)
 /// resolves.
-#[allow(clippy::too_many_lines, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#[allow(clippy::too_many_lines)]
 fn read_value<'a>(
     reader: &mut Reader<'a, '_>,
     arena: &mut Arena<'a>,
@@ -695,7 +705,6 @@ fn apply_ivar_pair(arena: &mut Arena<'_>, scratch: &mut Scratch, target: ValueId
 
 /// Stamps `id` as `target`'s declared encoding. For `Bytes`/`Str`, `ASCII-8BIT` keeps/restores `Kind::Bytes`
 /// and any other encoding sets `Kind::Str`; for `Regexp` only the encoding byte changes.
-#[allow(clippy::cast_possible_truncation)] // `Str` stores `id: u8` in `b`; `Regexp` packs `id` in byte 1 of `b`.
 fn tag_encoding(arena: &mut Arena<'_>, target: ValueId, node: Node, id: u8, custom: Option<u32>) {
     let mut updated = node;
     let was_custom = match node.kind {

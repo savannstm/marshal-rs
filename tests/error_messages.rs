@@ -1,6 +1,3 @@
-//! The error messages are what a user sees when a file fails to load or write, so each variant's wording and numbers are
-//! pinned here. A change to one of them should be deliberate.
-
 use marshal_rs::{ReadError, WriteError};
 
 #[test]

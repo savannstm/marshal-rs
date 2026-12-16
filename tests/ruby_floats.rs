@@ -1,10 +1,3 @@
-//! How each Ruby in `RUBIES` writes, loads and round-trips floats, against marshal-rs. The Ruby side is
-//! `tests/ruby_floats/floats.rb`, which prints the doubles it is given and what it writes and reads for them; the
-//! tests take the doubles from Ruby's output, so they need no generator here. Without `RUBIES` they do nothing.
-//!
-//!   RUBIES=<ruby>;<ruby>;... cargo test --test `ruby_floats`
-//!
-//! Use `RUBIES` as in `ruby_matrix.rs`: every interpreter to compare, separated by `:` (`;` on Windows).
 #![cfg(feature = "alloc")]
 
 use marshal_rs::{Arena, RubyVersion, ValueRef, dump, load_as};
@@ -119,10 +112,6 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Whether two doubles are the same number: equal, or both NaN (the bits of a NaN are not part of the value).
-#[allow(
-    clippy::float_cmp,
-    reason = "The test requires exact round trips, including special float values."
-)]
 fn same_float(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }

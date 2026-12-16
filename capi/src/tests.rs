@@ -766,20 +766,11 @@ fn a_symbol_encoding_that_is_not_a_string_is_unsupported() {
     assert_eq!(error.code, MrsError::Unsupported);
 }
 
-#[cfg(feature = "std")]
-extern "C" fn refuse_alloc(_size: usize, _align: usize) -> *mut u8 {
-    null_mut()
-}
-
-#[cfg(feature = "std")]
-extern "C" fn ignore_free(_ptr: *mut u8, _size: usize, _align: usize) {}
-
-#[cfg(feature = "std")]
 #[test]
-fn the_host_allocator_hook_is_accepted_with_std() {
-    // With `std` the hook is ignored; it must not change anything else the tests rely on.
-    mrs_set_allocator(refuse_alloc, ignore_free);
+fn incomplete_allocator_registration_keeps_the_system_allocator() {
     unsafe {
+        assert!(!mrs_set_allocator(None, None));
+        mrs_set_panic_handler(None);
         let arena = load_bytes(b"\x04\x08i\x06");
         assert_eq!(dump_bytes(arena), b"\x04\x08i\x06");
         mrs_arena_free(arena);
@@ -844,7 +835,7 @@ fn arena_new_as_and_convert_to_rewrite_versioned_floats() {
             &raw mut reason_len
         ));
         assert_eq!(value, MRS_VALUE_ID_NONE);
-        assert_eq!(bytes_arg(reason, reason_len), b"unknown Ruby version");
+        assert_eq!(bytes_arg(reason, reason_len), Some(&b"unknown Ruby version"[..]));
         mrs_arena_free(arena);
     }
 }
@@ -859,10 +850,6 @@ fn load_accepts_null_out_error() {
 }
 
 #[test]
-#[allow(
-    clippy::assert_is_empty,
-    reason = "The assertion directly expresses the expected emptiness."
-)]
 fn convert_to_reports_conversion_and_encoding_len_errors() {
     unsafe {
         let arena = &mut *mrs_arena_new_as(MrsRubyVersion::V4_0 as u32);
@@ -879,7 +866,7 @@ fn convert_to_reports_conversion_and_encoding_len_errors() {
             &raw mut reason_len
         ));
         assert_eq!(value, empty_sym);
-        assert!(!bytes_arg(reason, reason_len).is_empty());
+        assert!(!bytes_arg(reason, reason_len).unwrap().is_empty());
 
         assert!(!mrs_convert_to(
             arena,
@@ -891,7 +878,7 @@ fn convert_to_reports_conversion_and_encoding_len_errors() {
             &raw mut reason_len
         ));
         assert_eq!(value, MRS_VALUE_ID_NONE);
-        assert_eq!(bytes_arg(reason, reason_len), b"encoding name too long");
+        assert_eq!(bytes_arg(reason, reason_len), Some(&b"encoding name too long"[..]));
         mrs_arena_free(arena);
     }
 }
@@ -905,7 +892,7 @@ fn set_compare_by_identity_marks_hash_and_rejects_non_hash() {
         assert_ne!(mrs_flags(v4, hash) & MRS_FLAG_USER_CLASS, 0);
         let (mut class_ptr, mut class_len) = (null(), 0);
         assert!(mrs_class_name(v4, hash, &raw mut class_ptr, &raw mut class_len));
-        assert_eq!(bytes_arg(class_ptr, class_len), b"Hash");
+        assert_eq!(bytes_arg(class_ptr, class_len), Some(&b"Hash"[..]));
         assert!(mrs_set_root(v4, hash));
         assert_eq!(dump_bytes(v4), b"\x04\x08C:\x09Hash{\x00");
 
@@ -932,7 +919,7 @@ fn set_string_with_encoding_updates_kind_bytes_and_encoding() {
         assert_eq!(mrs_kind(v4, bytes_val), MrsKind::Bytes);
         let (mut ptr, mut len) = (null(), 0);
         assert!(mrs_as_bytes(v4, bytes_val, &raw mut ptr, &raw mut len));
-        assert_eq!(bytes_arg(ptr, len), b"b");
+        assert_eq!(bytes_arg(ptr, len), Some(&b"b"[..]));
 
         assert!(mrs_set_string_with_encoding(
             v4,
@@ -944,9 +931,9 @@ fn set_string_with_encoding_updates_kind_bytes_and_encoding() {
         ));
         assert_eq!(mrs_kind(v4, bytes_val), MrsKind::Str);
         assert!(mrs_as_bytes(v4, bytes_val, &raw mut ptr, &raw mut len));
-        assert_eq!(bytes_arg(ptr, len), b"c");
+        assert_eq!(bytes_arg(ptr, len), Some(&b"c"[..]));
         assert!(mrs_encoding_name(v4, bytes_val, &raw mut ptr, &raw mut len));
-        assert_eq!(bytes_arg(ptr, len), b"UTF-8");
+        assert_eq!(bytes_arg(ptr, len), Some(&b"UTF-8"[..]));
 
         assert!(!mrs_set_string_with_encoding(
             v4,
@@ -988,5 +975,70 @@ fn set_mantissa_bytes_controls_dumped_float_mantissa() {
         assert_eq!(dump_bytes(v192), with_tail);
         assert!(!mrs_set_mantissa_bytes(v192, 99));
         mrs_arena_free(v192);
+    }
+}
+
+#[test]
+fn tokens_read_and_write_back() {
+    let input = b"\x04\x08[\x07i\x06:\x06a";
+    let mut buffer = [0; 16];
+    let mut writer = MrsWriter {
+        data: buffer.as_mut_ptr(),
+        capacity: buffer.len(),
+        len: 0,
+    };
+    unsafe {
+        let reader = mrs_reader_new(input.as_ptr(), input.len(), core::ptr::null_mut());
+        let mut token = core::mem::MaybeUninit::<MrsToken>::uninit();
+        assert!(mrs_reader_next(reader, token.as_mut_ptr()));
+        assert!(mrs_write_header(&raw mut writer));
+        assert!(mrs_write_array_header(&raw mut writer, token.assume_init().count));
+        assert!(mrs_reader_next(reader, token.as_mut_ptr()));
+        assert!(mrs_write_fixnum(&raw mut writer, token.assume_init().value));
+        assert!(mrs_reader_next(reader, token.as_mut_ptr()));
+        let symbol = token.assume_init();
+        assert!(mrs_write_symbol(&raw mut writer, symbol.data, symbol.data_len));
+        assert!(!mrs_reader_next(reader, token.as_mut_ptr()));
+        assert_eq!(mrs_reader_error(reader), MrsError::UnexpectedEof);
+        mrs_reader_free(reader);
+
+        let len = writer.len;
+        assert!(!mrs_write_string(&raw mut writer, input.as_ptr(), input.len()));
+        assert_eq!(writer.len, len);
+    }
+    assert_eq!(&buffer[..writer.len], input);
+}
+
+#[test]
+fn null_handles_and_oversized_token_lengths_are_rejected() {
+    let mut err = NO_ERROR;
+    let mut len = 0usize;
+    let mut buf = [0u8; 16];
+    let mut writer = MrsWriter {
+        data: buf.as_mut_ptr(),
+        capacity: buf.len(),
+        len: 0,
+    };
+    unsafe {
+        assert!(mrs_load_ex(null(), 1, &raw mut err).is_null());
+        assert_eq!(err.code, MrsError::InvalidHeader);
+        assert!(mrs_load_ex(buf.as_ptr(), i32::MAX as usize + 1, &raw mut err).is_null());
+        assert_eq!(err.code, MrsError::LengthOverflow);
+        assert!(mrs_dump(null(), &raw mut len).is_null());
+        assert_eq!(mrs_root(null()), MRS_VALUE_ID_NONE);
+        assert_eq!(mrs_kind(null(), 0), MrsKind::Invalid);
+        assert_eq!(mrs_arena_list_len(null()), 0);
+        assert!(mrs_arena_list_take(null_mut(), 0).is_null());
+        assert!(!mrs_write_len(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_array_header(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_hash_header(&raw mut writer, 0x8000_0000, false));
+        assert!(!mrs_write_symbol_link(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_object_link(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_string(&raw mut writer, null(), 1));
+        assert!(!mrs_write_bignum(&raw mut writer, false, null(), 1));
+        assert_eq!(writer.len, 0);
+        let mut rerr = MrsError::Ok;
+        assert!(mrs_reader_new(null(), 1, &raw mut rerr).is_null());
+        assert_eq!(rerr, MrsError::InvalidHeader);
     }
 }

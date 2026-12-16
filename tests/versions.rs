@@ -1,12 +1,3 @@
-//! What differs between Ruby versions: the forms only some write, and the version-aware loader and builder.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
-#![allow(
-    clippy::similar_names,
-    reason = "Names reflect the corresponding format fields or test cases."
-)]
 #![cfg(feature = "alloc")]
 
 use marshal_rs::{Arena, ReadError, RubyVersion, ValueRef, dump, load, load_as, load_many_as};

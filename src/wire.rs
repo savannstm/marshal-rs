@@ -1,4 +1,18 @@
 //! Marshal wire-format constants and the packed-integer codec. `no_std` and allocation-free.
+//!
+//! [`encode_int`] and [`decode_int`] convert packed integers, and [`Tag`] names each value's lead byte.
+//!
+//! ```
+//! use marshal_rs::wire::{decode_int, encode_int, packed_int_tail_len};
+//!
+//! let mut buffer = [0; 5];
+//! let bytes = encode_int(300, &mut buffer);
+//! assert_eq!(bytes, [2, 0x2c, 0x01]);
+//!
+//! let lead = bytes[0] as i8;
+//! assert_eq!(packed_int_tail_len(lead), 2);
+//! assert_eq!(decode_int(lead, &bytes[1..]), 300);
+//! ```
 
 /// Marshal format version this crate reads and writes (4.8).
 pub const MAJOR_VERSION: u8 = 4;
@@ -118,7 +132,6 @@ pub const REGEXP_EXTENDED: u8 = 1 << 1;
 pub const REGEXP_MULTILINE: u8 = 1 << 2;
 
 /// Decodes a packed integer from its leading byte and `tail`. Callers must size `tail` via [`packed_int_tail_len`].
-#[allow(clippy::cast_sign_loss)]
 #[inline]
 #[must_use]
 pub fn decode_int(lead: i8, tail: &[u8]) -> i32 {
@@ -147,7 +160,6 @@ pub fn decode_int(lead: i8, tail: &[u8]) -> i32 {
 }
 
 /// Extra bytes [`decode_int`] needs after `lead`.
-#[allow(clippy::cast_sign_loss)]
 #[inline]
 #[must_use]
 pub const fn packed_int_tail_len(lead: i8) -> usize {
@@ -160,7 +172,6 @@ pub const fn packed_int_tail_len(lead: i8) -> usize {
 
 /// Encode a Marshal packed integer into `buf` (which must be at least 5
 /// bytes), returning the slice actually written.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
 #[inline]
 #[must_use]
 pub fn encode_int(value: i32, buf: &mut [u8; 5]) -> &[u8] {

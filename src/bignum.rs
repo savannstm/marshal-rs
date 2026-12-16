@@ -1,4 +1,13 @@
 //! Bignum <-> decimal-string conversion over plain byte arrays.
+//!
+//! [`decimal_to_le_bytes`] parses into a sign and magnitude, [`le_bytes_to_decimal`] formats them back.
+//!
+//! ```
+//! use marshal_rs::bignum::{decimal_to_le_bytes, le_bytes_to_decimal};
+//!
+//! let (negative, magnitude) = decimal_to_le_bytes("-18446744073709551616").unwrap();
+//! assert_eq!(le_bytes_to_decimal(negative, &magnitude), "-18446744073709551616");
+//! ```
 
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
@@ -13,7 +22,6 @@ pub const MAX_CONVERTIBLE_DIGITS: usize = 10_000;
 
 /// Converts a little-endian magnitude to a decimal string, with `-` if `negative` and nonzero.
 /// Quadratic: keep untrusted input within [`MAX_CONVERTIBLE_BYTES`].
-#[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub fn le_bytes_to_decimal(negative: bool, magnitude_le: &[u8]) -> String {
     let magnitude = normalize_magnitude(magnitude_le);
@@ -78,23 +86,38 @@ pub fn decimal_to_le_bytes(s: &str) -> Option<(bool, Vec<u8>)> {
         return None;
     }
 
-    let mut magnitude: Vec<u8> = alloc::vec![0];
-    for byte in digits.bytes() {
-        let digit = u32::from(byte - b'0');
-        let mut carry = digit;
-        for limb in &mut magnitude {
-            let acc = u32::from(*limb) * 10 + carry;
-            *limb = (acc & 0xff) as u8;
-            carry = acc >> 8;
+    // Base 10^9 into little-endian u32 limbs: one pass per nine digits instead of one per byte.
+    let mut limbs: Vec<u32> = Vec::with_capacity(digits.len() / 9 + 1);
+    let mut rest = digits.as_bytes();
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_at(rest.len().min(9));
+        rest = tail;
+        let mut chunk = 0u64;
+        let mut base = 1u64;
+        for &byte in head {
+            chunk = chunk * 10 + u64::from(byte - b'0');
+            base *= 10;
         }
-        while carry > 0 {
-            magnitude.push((carry & 0xff) as u8);
-            carry >>= 8;
+        let mut carry = chunk;
+        for limb in &mut limbs {
+            let acc = u64::from(*limb) * base + carry;
+            *limb = acc as u32;
+            carry = acc >> 32;
+        }
+        if carry > 0 {
+            limbs.push(carry as u32);
         }
     }
 
+    let mut magnitude = Vec::with_capacity((limbs.len() * 4).max(1));
+    for limb in limbs {
+        magnitude.extend_from_slice(&limb.to_le_bytes());
+    }
     while magnitude.len() > 1 && magnitude.last() == Some(&0) {
         magnitude.pop();
+    }
+    if magnitude.is_empty() {
+        magnitude.push(0);
     }
     let negative = negative && magnitude != [0];
     Some((negative, magnitude))

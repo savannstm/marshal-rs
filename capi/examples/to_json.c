@@ -2,6 +2,8 @@
 #include <marshal-rs/marshal-rs.h>
 
 #include <math.h>
+#include <stdalign.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,14 +16,17 @@ static uint8_t* host_alloc(size_t size, size_t align) {
     if (size == 0) {
         size = 1;
     }
-    // Plain malloc guarantees only alignof(max_align_t), 16 bytes on every target here; stricter alignment
-    // goes through the platform's aligned allocator (MSVC's UCRT has no standard aligned_alloc).
-    if (align <= 16) {
+    // Plain malloc guarantees only alignof(max_align_t); stricter alignment goes through the platform's aligned
+    // allocator (MSVC's UCRT has no standard aligned_alloc).
+    if (align <= alignof(max_align_t)) {
         return (uint8_t*)malloc(size);
     }
 #ifdef _WIN32
     return (uint8_t*)_aligned_malloc(size, align);
 #else
+    if (size > SIZE_MAX - align + 1) {
+        return NULL;
+    }
     size_t rounded = (size + align - 1) & ~(align - 1);
     return (uint8_t*)aligned_alloc(align, rounded);
 #endif
@@ -29,7 +34,7 @@ static uint8_t* host_alloc(size_t size, size_t align) {
 
 static void host_free(uint8_t* ptr, size_t size, size_t align) {
     (void)size;
-    if (align <= 16) {
+    if (align <= alignof(max_align_t)) {
         free(ptr);
         return;
     }
@@ -73,28 +78,44 @@ static bool is_ascii(const uint8_t* data, size_t len) {
 static bool is_valid_utf8(const uint8_t* data, size_t len) {
     size_t idx = 0;
     while (idx < len) {
-        uint8_t byte = data[idx];
-        size_t extra;
-        if ((byte & 0x80) == 0x00) {
-            extra = 0;
-        } else if ((byte & 0xE0) == 0xC0) {
-            extra = 1;
-        } else if ((byte & 0xF0) == 0xE0) {
-            extra = 2;
-        } else if ((byte & 0xF8) == 0xF0) {
-            extra = 3;
+        uint8_t b0 = data[idx];
+        if (b0 <= 0x7F) {
+            idx += 1;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (idx + 1 >= len || (data[idx + 1] & 0xC0) != 0x80) {
+                return false;
+            }
+            idx += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (idx + 2 >= len) {
+                return false;
+            }
+            uint8_t b1 = data[idx + 1];
+            uint8_t b2 = data[idx + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) {
+                return false;
+            }
+            if ((b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0)) {
+                return false;
+            }
+            idx += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (idx + 3 >= len) {
+                return false;
+            }
+            uint8_t b1 = data[idx + 1];
+            uint8_t b2 = data[idx + 2];
+            uint8_t b3 = data[idx + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) {
+                return false;
+            }
+            if ((b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90)) {
+                return false;
+            }
+            idx += 4;
         } else {
             return false;
         }
-        if (idx + extra >= len) {
-            return false;
-        }
-        for (size_t j = 1; j <= extra; j++) {
-            if ((data[idx + j] & 0xC0) != 0x80) {
-                return false;
-            }
-        }
-        idx += extra + 1;
     }
     return true;
 }
@@ -115,7 +136,9 @@ static bool is_valid_utf8(const uint8_t* data, size_t len) {
 
 // Nesting deeper than this (or a self-containing value) is cut off instead of overflowing the C stack.
 // Same limit as marshal_rs::ser::MAX_NESTING on the Rust side.
-enum { MAX_NESTING = 256 };
+enum {
+    MAX_NESTING = 256
+};
 
 static yyjson_mut_val* base64_to_json(yyjson_mut_doc* doc, const uint8_t* data, size_t len) {
     static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -225,7 +248,8 @@ static yyjson_mut_val* pair_to_json(
 }
 
 // `__extensions` and `__ivars`, which any kind of value can have.
-static void add_extras(yyjson_mut_doc* doc, yyjson_mut_val* out, const MrsArena* arena, MrsValueId value_id, int depth) {
+static void
+add_extras(yyjson_mut_doc* doc, yyjson_mut_val* out, const MrsArena* arena, MrsValueId value_id, int depth) {
     uint32_t extensions = mrs_extension_count(arena, value_id);
     if (extensions > 0) {
         yyjson_mut_val* array = yyjson_mut_arr(doc);
@@ -308,7 +332,9 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         add_name(doc, out, "__class", class_ptr, class_len);
     }
 
-    if (flags & (MRS_FLAG_USER_CLASS | MRS_FLAG_USER_DEFINED | MRS_FLAG_OLD_MODULE | MRS_FLAG_IDENTITY)) {
+    // A plain identity hash says so with its class, `Hash`; only a subclass emits `"identity"`.
+    bool identity_subclass = (flags & MRS_FLAG_IDENTITY) != 0 && !(class_len == 4 && memcmp(class_ptr, "Hash", 4) == 0);
+    if ((flags & (MRS_FLAG_USER_CLASS | MRS_FLAG_USER_DEFINED | MRS_FLAG_OLD_MODULE)) || identity_subclass) {
         yyjson_mut_val* names = yyjson_mut_arr(doc);
         if (flags & MRS_FLAG_OLD_MODULE) {
             yyjson_mut_arr_add_str(doc, names, "old_module");
@@ -319,7 +345,7 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         if (flags & MRS_FLAG_USER_DEFINED) {
             yyjson_mut_arr_add_str(doc, names, "user_defined");
         }
-        if (flags & MRS_FLAG_IDENTITY) {
+        if (identity_subclass) {
             yyjson_mut_arr_add_str(doc, names, "identity");
         }
         yyjson_mut_obj_add_val(doc, out, "__flags", names);
@@ -384,8 +410,14 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
                     yyjson_mut_obj_add_str(doc, out, "__value", "nan");
                 } else if (isinf(value)) {
                     yyjson_mut_obj_add_str(doc, out, "__value", value < 0.0 ? "-inf" : "inf");
+                } else if (value == 0.0) {
+                    yyjson_mut_obj_add_str(doc, out, "__value", signbit(value) ? "-0" : "0");
                 } else {
-                    yyjson_mut_obj_add_real(doc, out, "__value", value);
+                    char text[64];
+                    int written = snprintf(text, sizeof(text), "%.17g", value);
+                    if (written > 0 && (size_t)written < sizeof(text)) {
+                        yyjson_mut_obj_add_strncpy(doc, out, "__value", text, (size_t)written);
+                    }
                 }
             }
             break;
@@ -492,7 +524,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    mrs_set_allocator(host_alloc, host_free);
+    if (!mrs_set_allocator(host_alloc, host_free)) {
+        return 1;
+    }
 
     FILE* input = fopen(argv[1], "rb");
     if (!input) {

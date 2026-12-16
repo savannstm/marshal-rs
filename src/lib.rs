@@ -32,7 +32,7 @@ mod base64;
 #[cfg(feature = "serde")]
 pub mod ser;
 
-pub use reader::{FixedSymbolTable, ReadError, Reader, Span, SymbolEncoding, SymbolTable, Token};
+pub use reader::{FixedSymbolTable, ReadError, Reader, ReaderState, Span, SymbolEncoding, SymbolTable, Token};
 pub use wire::{RubyVersion, Tag};
 pub use writer::{Sink, WriteError, Writer};
 

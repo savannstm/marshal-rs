@@ -1,6 +1,14 @@
 //! Writes an [`Arena`] back to a Marshal byte stream.
 //!
 //! Traversal uses an explicit work stack: a hostile input can nest as deep as its length, so recursion would overflow.
+//!
+//! ```
+//! use marshal_rs::{dump, load};
+//!
+//! let bytes = b"\x04\x08[\x07i\x06T";
+//! assert_eq!(dump(&load(bytes)?), bytes);
+//! # Ok::<(), marshal_rs::ReadError>(())
+//! ```
 
 use crate::{
     arena::{Arena, Flags, Kind, Node, SymId, ValueId},
@@ -11,12 +19,20 @@ use alloc::{collections::BTreeMap, vec::Vec};
 /// Serializes `arena` back to Marshal bytes. Infallible: the builder rejects ids that are not nodes of the arena.
 #[must_use]
 pub fn dump(arena: &Arena<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    dump_into(arena, &mut out);
+    out
+}
+
+/// Appends the Marshal 4.8 bytes for `arena` directly into `out`.
+pub fn dump_into(arena: &Arena<'_>, out: &mut Vec<u8>) {
+    out.reserve(arena.nodes.len() * 8 + 64);
     let mut name_nodes = BTreeMap::new();
     for &id in &arena.name_nodes {
         name_nodes.entry(arena.blob(arena.node(id).a)).or_insert(id);
     }
     let mut dumper = Dumper {
-        writer: Writer::new(Vec::with_capacity(arena.nodes.len() * 8 + 64)),
+        writer: Writer::new(out),
         arena,
         sym_link: alloc::vec![u32::MAX; arena.symbols.len()],
         obj_link: alloc::vec![u32::MAX; arena.nodes.len()],
@@ -30,11 +46,10 @@ pub fn dump(arena: &Arena<'_>) -> Vec<u8> {
     };
     let _: Result<(), core::convert::Infallible> = dumper.writer.write_header();
     dumper.write_value(arena.root());
-    dumper.writer.into_inner()
 }
 
-struct Dumper<'r, 'a> {
-    writer: Writer<Vec<u8>>,
+struct Dumper<'o, 'r, 'a> {
+    writer: Writer<&'o mut Vec<u8>>,
     arena: &'r Arena<'a>,
     sym_link: Vec<u32>,
     obj_link: Vec<u32>,
@@ -66,7 +81,7 @@ enum Work {
     Number(ValueId),
 }
 
-impl<'r> Dumper<'r, '_> {
+impl<'r> Dumper<'_, 'r, '_> {
     /// The `obj_link` of a value being written that has no number yet.
     const UNFINISHED: u32 = u32::MAX - 1;
 
@@ -119,7 +134,7 @@ impl<'r> Dumper<'r, '_> {
 
     // One exhaustive match is clearer than splitting it. The `as _` casts on `node.a`/`node.b` reinterpret
     // packed payload bits (fixnum bits, encoding and option bytes); they do not narrow ranges.
-    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[allow(clippy::too_many_lines)]
     fn write_node(&mut self, id: ValueId) {
         let node = *self.arena.node(id);
 
@@ -197,7 +212,6 @@ impl<'r> Dumper<'r, '_> {
             return;
         }
 
-        let mut class_written = false;
         if node.flags.contains(Flags::USER_CLASS) {
             let _ = self.writer.write_uclass_tag();
             self.write_symbol_ref(node.class);
@@ -205,7 +219,6 @@ impl<'r> Dumper<'r, '_> {
                 let _ = self.writer.write_uclass_tag();
                 self.write_fixed_symbol(2, b"Hash");
             }
-            class_written = true;
         } else if node.flags.contains(Flags::USER_DEFINED) {
             self.write_class_name_tag(crate::wire::Tag::UserDef, node.class);
             let _ = self.writer.write_chunk(self.arena.blob(node.a));
@@ -286,34 +299,26 @@ impl<'r> Dumper<'r, '_> {
             }
 
             Kind::Struct => {
-                if !class_written {
-                    let _ = self.writer.write_tag(crate::wire::Tag::Struct);
-                    self.write_symbol_ref(node.class);
-                }
+                let _ = self.writer.write_tag(crate::wire::Tag::Struct);
+                self.write_symbol_ref(node.class);
                 let _ = self.writer.write_len(node.b);
                 self.push_members(node.a, node.b);
             }
 
             Kind::Object => {
-                if !class_written {
-                    let _ = self.writer.write_tag(crate::wire::Tag::Object);
-                    self.write_symbol_ref(node.class);
-                }
+                let _ = self.writer.write_tag(crate::wire::Tag::Object);
+                self.write_symbol_ref(node.class);
                 let _ = self.writer.write_len(node.b);
                 self.push_members(node.a, node.b);
             }
 
             Kind::Class => {
-                if !class_written {
-                    let _ = self.writer.write_class_name(self.arena.blob(node.a));
-                }
+                let _ = self.writer.write_class_name(self.arena.blob(node.a));
             }
 
             Kind::Module => {
-                if !class_written {
-                    let old = node.flags.contains(Flags::OLD_MODULE);
-                    let _ = self.writer.write_module_name(self.arena.blob(node.a), old);
-                }
+                let old = node.flags.contains(Flags::OLD_MODULE);
+                let _ = self.writer.write_module_name(self.arena.blob(node.a), old);
             }
         }
     }
@@ -323,7 +328,6 @@ impl<'r> Dumper<'r, '_> {
             Kind::Nil => drop(self.writer.write_nil()),
             Kind::True => drop(self.writer.write_bool(true)),
             Kind::False => drop(self.writer.write_bool(false)),
-            #[allow(clippy::cast_possible_wrap)]
             Kind::Fixnum => drop(self.writer.write_fixnum(payload as i32)),
             Kind::Symbol => self.write_symbol_ref(payload),
             _ => unreachable!("not a scalar kind"),
@@ -346,7 +350,6 @@ impl<'r> Dumper<'r, '_> {
 
     /// Writes the ivar count and pairs that follow an outer `TYPE_IVAR` wrap: the encoding pair, if
     /// any, then the value's other instance variables (their names and values are queued).
-    #[allow(clippy::cast_possible_truncation)] // the count is at most the number of nodes
     fn write_trailing_ivars(&mut self, encoding_id: Option<u8>, target: ValueId) {
         let extras = self.arena.extra_ivars_of(target);
         let _ = self

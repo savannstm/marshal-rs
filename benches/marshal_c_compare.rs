@@ -1,20 +1,3 @@
-//! Wall-clock comparison of marshal-rs against Ruby's stock `Marshal`
-//! (`marshal.c`), run via the real `ruby` interpreter - see
-//! `benches/marshal_c_compare.rb` for the Ruby-side timing. Requires `ruby`
-//! on `PATH`.
-
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
-#![allow(
-    clippy::cast_possible_wrap,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
-#![allow(
-    clippy::cast_precision_loss,
-    reason = "Benchmark ratios only need approximate timing values."
-)]
 use marshal_rs::{Arena, dump, load};
 use std::{
     process::Command,

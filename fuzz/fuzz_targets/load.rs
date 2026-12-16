@@ -1,6 +1,7 @@
 //! Everything that reads Marshal bytes: the allocation-free reader, `load` and its versioned forms, the value
 //! accessors, `convert_to`, `dump`, and the serde envelope through JSON and CBOR. The input is the raw stream, so any
 //! real file is a seed.
+
 use marshal_rs::ser::{BinaryMode, Envelope};
 use marshal_rs::{
     Arena, FixedSymbolTable, Reader, RubyVersion, Span, ValueRef, dump, load, load_as, load_many, load_many_as,

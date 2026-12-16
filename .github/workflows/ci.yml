@@ -67,22 +67,26 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "4.0"
-      - run: cargo test --no-fail-fast --locked
       - run: cargo test --no-fail-fast --locked --all-features
       # The workspace root is the default member, so the C API's unit tests run only when named.
       - run: cargo test --no-fail-fast --locked --all-features -p marshal-rs-capi
       - run: cargo test --no-fail-fast --locked --all-features -p marshal-rs-wasm --lib
       - run: cargo build --locked --all-features --examples
       - run: cargo run --locked --example basic
-      - name: Run YAML example
+      - run: cargo run --locked --example tokens --no-default-features
+      - run: cargo run --locked --example builder
+      - run: cargo run --locked --example encoding
+      - name: Run JSON, convert and fixture_check examples
         shell: bash
         run: |
-          printf '\x04\x08{\x06:\x06ai\x06' > "$RUNNER_TEMP/yaml_sample.bin"
-          cargo run --locked --example yaml -- "$RUNNER_TEMP/yaml_sample.bin" "$RUNNER_TEMP/yaml_sample.yaml"
+          printf '\x04\x08{\x06:\x06ai\x06' > "$RUNNER_TEMP/json_sample.bin"
+          cargo run --locked --example to_json -- "$RUNNER_TEMP/json_sample.bin" "$RUNNER_TEMP/json_sample.json"
+          grep -q 'hash' "$RUNNER_TEMP/json_sample.json"
+          printf '\x04\x08"\x07\xc3\xa9' > "$RUNNER_TEMP/old.bin"
+          cargo run --locked --example convert -- "$RUNNER_TEMP/old.bin" "$RUNNER_TEMP/new.bin" UTF-8
           mkdir -p "$RUNNER_TEMP/marshal-fixtures"
-          cp "$RUNNER_TEMP/yaml_sample.bin" "$RUNNER_TEMP/marshal-fixtures/sample.rvdata2"
+          cp "$RUNNER_TEMP/json_sample.bin" "$RUNNER_TEMP/marshal-fixtures/sample.rvdata2"
           cargo run --locked --example fixture_check -- "$RUNNER_TEMP/marshal-fixtures"
-          grep -q 'hash' "$RUNNER_TEMP/yaml_sample.yaml"
 
   features:
     name: Feature builds
@@ -104,6 +108,7 @@ jobs:
       - run: cargo check --locked --all-targets --no-default-features
       - run: cargo test --no-fail-fast --locked --no-default-features
       - run: cargo test --no-fail-fast --locked --no-default-features --features alloc
+      - run: cargo test --no-fail-fast --locked --no-default-features --features std
       - run: cargo test --no-fail-fast --locked --no-default-features --features serde
       - run: cargo check --locked -p marshal-rs --no-default-features --features serde --target thumbv7m-none-eabi
       - run: cargo build --locked -p marshal-rs-capi --lib --no-default-features --target thumbv7m-none-eabi
@@ -127,6 +132,7 @@ jobs:
       - run: cargo check --locked -p marshal-rs --lib --no-default-features
       - run: cargo check --locked -p marshal-rs-capi --lib --no-default-features
       - run: cargo check --locked -p marshal-rs-wasm --lib --target wasm32-unknown-unknown
+      - run: cargo check --locked -p marshal-rs-python
 
   c-api:
     name: C API test
@@ -146,11 +152,25 @@ jobs:
       - run: cargo build --locked -p marshal-rs-capi --all-features
       # The header goes under marshal-rs/ because c_api.c includes <marshal-rs/marshal-rs.h>.
       - run: cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal-rs.h
+      # Catches an example that no step below builds.
+      - name: Compile every C example
+        run: cc -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -c -Itarget/capi -Icapi/examples capi/examples/*.c
       - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/capi/c_api
       - name: Run C17 example
         run: |
           cc -std=c17 -Wall -Wextra -Werror -Itarget/capi capi/examples/basic.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/basic
           target/basic
+      - name: Run the other C17 examples
+        run: |
+          for name in builder encoding convert fixture_check tokens; do
+            cc -std=c17 -Wall -Wextra -Werror -Itarget/capi "capi/examples/$name.c" target/debug/libmarshal_rs.a -lpthread -ldl -lm -o "target/$name"
+          done
+          target/builder
+          target/encoding
+          target/tokens
+          printf '\x04\x08"\x07\xc3\xa9' > target/old.bin
+          target/convert target/old.bin target/new.bin UTF-8
+          target/fixture_check target/new.bin
       - run: target/capi/c_api
       - name: C API test without std (HostAlloc)
         run: |
@@ -160,9 +180,9 @@ jobs:
       - name: C JSON example without std (HostAlloc)
         run: |
           cc -std=c17 -c capi/examples/yyjson/yyjson.c -o target/capi/yyjson.o
-          cc -std=c17 -Wall -Wextra -Werror -Itarget/capi -Icapi/examples capi/examples/dump_to_json.c target/capi/yyjson.o target/nostd/debug/libmarshal_rs.a -lc -o target/capi/dump_to_json
+          cc -std=c17 -Wall -Wextra -Werror -Itarget/capi -Icapi/examples capi/examples/to_json.c target/capi/yyjson.o target/nostd/debug/libmarshal_rs.a -lc -o target/capi/to_json
           printf '\x04\x08{\x06:\x06ai\x06' > target/capi/sample.bin
-          target/capi/dump_to_json target/capi/sample.bin target/capi/sample.json
+          target/capi/to_json target/capi/sample.bin target/capi/sample.json
           grep -q '"__type":"hash"' target/capi/sample.json
       - name: C test against the installed library
         run: |
@@ -199,7 +219,7 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
           # `-Zbuild-std` rebuilds std under the dev profile, which is `panic = "abort"`, and the test harness needs unwinding.
           CARGO_PROFILE_DEV_PANIC: unwind
-        run: cargo test --no-fail-fast -Zbuild-std --locked --all-features --target x86_64-unknown-linux-gnu --tests -p marshal-rs -p marshal-rs-capi
+        run: cargo test --no-fail-fast -Zbuild-std --locked --all-features --target x86_64-unknown-linux-gnu --lib --tests -p marshal-rs -p marshal-rs-capi
       - name: C test under AddressSanitizer
         env:
           RUSTFLAGS: -Zsanitizer=address
@@ -394,16 +414,22 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-pack
+      # Catches an example that no step below runs.
+      - name: Compile every Node.js example
+        shell: bash
+        run: for file in wasm/examples/*.mjs; do node --check "$file"; done
       - run: cargo clippy --locked -p marshal-rs-wasm --target wasm32-unknown-unknown --all-targets --all-features -- -D warnings
       # wasm-pack exits 0 even when no test runs, so require at least one passing test.
       - name: Node.js tests
         shell: bash
         run: |
+          set -o pipefail
           wasm-pack test --node wasm --locked --all-features 2>&1 | tee node.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' node.log
       - name: Chrome tests
         shell: bash
         run: |
+          set -o pipefail
           wasm-pack test --headless --chrome wasm --locked --all-features 2>&1 | tee chrome.log
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' chrome.log
       - name: JavaScript package smoke test
@@ -412,7 +438,14 @@ jobs:
           node wasm/tests/node.mjs
       - name: Run Node.js example
         run: |
-          node wasm/examples/node.mjs
+          node wasm/examples/basic.mjs
+          node wasm/examples/builder.mjs
+          node wasm/examples/encoding.mjs
+          node wasm/examples/tokens.mjs
+          printf '\x04\x08"\x07\xc3\xa9' > old.rxdata
+          node wasm/examples/convert.mjs old.rxdata new.rxdata UTF-8
+          node wasm/examples/to_json.mjs new.rxdata new.json
+          node wasm/examples/fixture_check.mjs .
       - name: Release build
         run: wasm-pack build --release --target web wasm --locked
       - name: Load browser example
@@ -433,6 +466,112 @@ jobs:
           name: dist-wasm
           path: marshal-rs-wasm.tar.gz
           if-no-files-found: error
+
+  python-musl:
+    name: Python wheel (musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64-unknown-linux-musl
+          manylinux: musllinux_1_2
+          args: --locked --manifest-path python/Cargo.toml --profile python-dist --out wheels --auditwheel check
+      - name: Verify musl wheel on Alpine
+        run: |
+          python -m pip install abi3audit
+          abi3audit --strict --report wheels/*.whl
+          python python/tests/check_wheel.py wheels/*.whl
+          docker run --rm -v "$PWD:/io:ro" -w /io python:3.13-alpine \
+            sh -ec 'python -m pip install --no-index wheels/*-musllinux_1_2_x86_64.whl && python -c "import marshal_rs._native"'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-python-x86_64-unknown-linux-musl
+          path: wheels/*.whl
+          if-no-files-found: error
+
+  python-wheel:
+    name: CPython abi3 wheel (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: x86_64
+          manylinux: '2_28'
+          args: --locked -m python/Cargo.toml --profile python-dist --out wheels --auditwheel check
+      - name: Type check the examples
+        shell: bash
+        run: |
+          python -m pip install mypy
+          python -m compileall -q python/examples
+          MYPYPATH=python/bindings python -m mypy python/examples --cache-dir target/mypy
+      - name: Check stable ABI and wheel contents
+        shell: bash
+        run: |
+          python -m pip install abi3audit
+          abi3audit --strict --report wheels/*.whl
+          python python/tests/check_wheel.py wheels/*.whl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-python-${{ runner.os }}
+          path: wheels/*.whl
+          if-no-files-found: error
+
+  python-test:
+    name: CPython ${{ matrix.python }} (${{ matrix.os }})
+    needs: python-wheel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist-python-${{ runner.os }}
+          path: wheels
+      - name: Install and test the wheel
+        shell: bash
+        run: |
+          python -m pip install --no-index wheels/*.whl
+          python -I -m unittest discover -s python/tests
+          for name in basic tokens builder encoding; do python -I "python/examples/$name.py"; done
+          printf '\x04\x08"\x07\xc3\xa9' > old.rxdata
+          python -I python/examples/convert.py old.rxdata new.rxdata UTF-8
+          python -I python/examples/to_json.py new.rxdata new.json
+          python -I python/examples/fixture_check.py .
+      - uses: ruby/setup-ruby@v1
+        if: matrix.python == '3.10'
+        with:
+          ruby-version: "4.0"
+      - if: matrix.python == '3.10'
+        run: python -I python/tests/roundtrip.py
 
   dist:
     name: C library (${{ matrix.target }})

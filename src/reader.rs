@@ -2,6 +2,18 @@
 //!
 //! Each [`Reader::next`] call yields one [`Token`]; the caller sequences nested values using their declared lengths.
 //! An `Ivar` wrapper's pairs come after the wrapped value, so read the value first, then [`Reader::next_ivar_count`].
+//!
+//! ```
+//! use marshal_rs::{FixedSymbolTable, Reader, Span, Token};
+//!
+//! let mut slots = [Span { offset: 0, len: 0 }; 8];
+//! let mut symbols = FixedSymbolTable::new(&mut slots);
+//! let mut reader = Reader::new(b"\x04\x08[\x07i\x06T", &mut symbols)?;
+//! assert_eq!(reader.next()?, Token::BeginArray(2));
+//! assert_eq!(reader.next()?, Token::Fixnum(1));
+//! assert_eq!(reader.next()?, Token::True);
+//! # Ok::<(), marshal_rs::ReadError>(())
+//! ```
 
 use crate::wire::{self, RubyVersion, Tag};
 use core::fmt;
@@ -16,7 +28,6 @@ pub struct Span {
 
 /// Storage for the symbol table that `SymLink` back-references index into.
 /// Implemented for a fixed slice ([`FixedSymbolTable`]) and, under `alloc`, for `Vec<Span>`.
-#[allow(clippy::missing_errors_doc)]
 pub trait SymbolTable {
     fn push(&mut self, span: Span) -> Result<u32, ReadError>;
     fn get(&self, idx: u32) -> Option<Span>;
@@ -35,7 +46,6 @@ impl<'b> FixedSymbolTable<'b> {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 impl SymbolTable for FixedSymbolTable<'_> {
     #[inline]
     fn push(&mut self, span: Span) -> Result<u32, ReadError> {
@@ -53,7 +63,6 @@ impl SymbolTable for FixedSymbolTable<'_> {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 #[cfg(feature = "alloc")]
 impl SymbolTable for alloc::vec::Vec<Span> {
     #[inline]
@@ -66,7 +75,6 @@ impl SymbolTable for alloc::vec::Vec<Span> {
     #[inline]
     // Plain `self.get` would resolve to this trait method (u32 index), so the slice is needed.
     // Stable clippy doesn't know this nightly lint, so `unknown_lints` covers that case.
-    #[allow(unknown_lints, clippy::unnecessary_as_slice)]
     fn get(&self, idx: u32) -> Option<Span> {
         self.as_slice().get(idx as usize).copied()
     }
@@ -220,6 +228,56 @@ pub enum SymbolEncoding<'a> {
     NamedLink(u32),
 }
 
+/// A reader checkpoint independent of the lifetimes of the input and symbol table.
+pub struct ReaderState {
+    pos: usize,
+    last_symbol: u32,
+    encoding: SymbolEncoding<'static>,
+    name: Option<Span>,
+    wrapped: bool,
+    version: Option<RubyVersion>,
+}
+
+impl ReaderState {
+    #[inline]
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn remaining(&self, buf: &[u8]) -> usize {
+        buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_symbol(&self) -> u32 {
+        self.last_symbol
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn last_symbol_wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn last_symbol_encoding<'a>(&self, buf: &'a [u8]) -> SymbolEncoding<'a> {
+        self.name.map_or(self.encoding, |span| {
+            let start = span.offset as usize;
+            SymbolEncoding::Named(&buf[start..start + span.len as usize])
+        })
+    }
+
+    #[inline]
+    pub const fn set_version(&mut self, version: RubyVersion) {
+        self.version = Some(version);
+    }
+}
+
 /// A stackless pull-parser over a Marshal 4.8 byte stream.
 pub struct Reader<'a, 'b> {
     buf: &'a [u8],
@@ -231,13 +289,52 @@ pub struct Reader<'a, 'b> {
     version: Option<RubyVersion>,
 }
 
-#[allow(
-    clippy::missing_errors_doc,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap
-)]
 impl<'a, 'b> Reader<'a, 'b> {
+    /// Save the cursor, leaving the buffer and symbol table with the caller.
+    #[must_use]
+    pub fn checkpoint(&self) -> ReaderState {
+        let mut name = None;
+        let encoding = match self.last_encoding {
+            SymbolEncoding::Named(bytes) => {
+                // Named encodings always borrow a chunk of this input, whose length fits in i32.
+                name = Some(Span {
+                    offset: (bytes.as_ptr() as usize - self.buf.as_ptr() as usize) as u32,
+                    len: bytes.len() as u32,
+                });
+                SymbolEncoding::Bare
+            }
+            SymbolEncoding::NamedLink(idx) => SymbolEncoding::NamedLink(idx),
+            SymbolEncoding::Bare => SymbolEncoding::Bare,
+            SymbolEncoding::Utf8 => SymbolEncoding::Utf8,
+            SymbolEncoding::UsAscii => SymbolEncoding::UsAscii,
+        };
+        ReaderState {
+            pos: self.pos,
+            last_symbol: self.last_symbol,
+            encoding,
+            name,
+            wrapped: self.last_wrapped,
+            version: self.version,
+        }
+    }
+
+    /// Resume on the same input and symbol table used at the checkpoint.
+    pub fn resume(buf: &'a [u8], symbols: &'b mut dyn SymbolTable, state: &ReaderState) -> Result<Self, ReadError> {
+        let mut reader = Self::new(buf, symbols)?;
+        if state.pos > buf.len() {
+            return Err(ReadError::LengthOverflow);
+        }
+        reader.pos = state.pos;
+        reader.last_symbol = state.last_symbol;
+        reader.last_encoding = state.name.map_or(state.encoding, |span| {
+            let start = span.offset as usize;
+            SymbolEncoding::Named(&buf[start..start + span.len as usize])
+        });
+        reader.last_wrapped = state.wrapped;
+        reader.version = state.version;
+        Ok(reader)
+    }
+
     /// Validates the 2-byte `\x04\x08` header and returns a reader positioned
     /// just after it. `symbols` must be empty: spans left from another stream would answer this one's links.
     pub fn new(buf: &'a [u8], symbols: &'b mut dyn SymbolTable) -> Result<Self, ReadError> {
@@ -535,7 +632,6 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// Reads the next token. There is no end-of-stream token; the caller tracks how many are due.
-    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Token<'a>, ReadError> {
         match self.read_tag()? {
             Tag::Nil => Ok(Token::Nil),

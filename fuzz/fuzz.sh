@@ -54,7 +54,7 @@ target=${1:?usage: fuzz.sh setup | fuzz.sh <target> [seconds]}
 seconds=${2:-}
 smoke=$((${seconds:-0} > 0 && seconds < 600))
 jobs=${JOBS:-$(nproc)}
-triple=x86_64-unknown-linux-gnu
+triple=$(rustc -vV | awk '/^host:/ {print $2}')
 corpus=$work/corpus/$target
 out=$work/out/$target
 findings=$work/findings/$target
@@ -123,13 +123,23 @@ if ((!smoke)); then
     [[ -z $fixed ]] || xargs -d '\n' rm -f <<< "$fixed"
 fi
 check "$known" "earlier finding"
-if [[ -z $(ls -A "$corpus") && -f $fuzz/corpus.tar.gz ]]; then
-    tar -xzf "$fuzz/corpus.tar.gz" -C "$corpus"
+case $target in
+    de) seed_filter=( \( -name '*.json' -o -name '*.cbor' \) ) ;;
+    builder) seed_filter=( -false ) ;;
+    *) seed_filter=( -name '*.bin' ) ;;
+esac
+if [[ $target != builder && -z $(ls -A "$corpus") && -f $fuzz/corpus.tar.gz ]]; then
+    tmp_corpus=$(mktemp -d)
+    tar -xzf "$fuzz/corpus.tar.gz" -C "$tmp_corpus"
+    find "$tmp_corpus" -type f ! -name '.*' "${seed_filter[@]}" -exec cp -f -t "$corpus" {} + 2> /dev/null || true
+    rm -rf "$tmp_corpus"
 fi
-find "$fuzz/seeds" -type f ! -name '.*' -exec cp -f -t "$corpus" {} + 2> /dev/null || true
+find "$fuzz/seeds" -type f ! -name '.*' "${seed_filter[@]}" -exec cp -f -t "$corpus" {} + 2> /dev/null || true
 [[ -n $(ls -A "$corpus") ]] || echo seed > "$corpus/seed"
 
 export AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+# afl-fuzz would skip a corpus entry that now crashes, and cmin would drop it: report it instead.
+export AFL_CRASHING_SEEDS_AS_NEW_CRASH=1
 # The corpus is already known to be good, so a short run fuzzes instead of calibrating it and running CmpLog over it.
 export AFL_FAST_CAL=1 AFL_CMPLOG_ONLY_NEW=1
 

@@ -1,5 +1,3 @@
-#![allow(clippy::cast_possible_wrap)]
-
 use marshal_rs::wire::{MAJOR_VERSION, MINOR_VERSION, Tag, decode_int, encode_int, packed_int_tail_len};
 
 fn roundtrip(value: i32) {

@@ -1,4 +1,14 @@
 //! Rewrites an [`Arena`] to what another Ruby writes: [`Arena::convert_to`].
+//!
+//! ```
+//! use marshal_rs::{RubyVersion, dump, load_as};
+//!
+//! // A Ruby 1.8.7 string has no encoding. Name it when going to a later Ruby.
+//! let mut arena = load_as(b"\x04\x08\"\x07\xc3\xa9", RubyVersion::V1_8_7)?;
+//! arena.convert_to(RubyVersion::V4_0, Some(b"UTF-8"))?;
+//! assert_eq!(dump(&arena), b"\x04\x08I\"\x07\xc3\xa9\x06:\x06ET");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::{
     arena::{Arena, Flags, Kind, Node, SymId, ValueId},
@@ -115,7 +125,6 @@ impl Arena<'_> {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn written(&self) -> Written {
         let mut seen = alloc::vec![false; self.nodes.len()];
         let mut used = alloc::vec![false; self.symbols.len()];
@@ -303,7 +312,6 @@ impl Arena<'_> {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn convert_symbols(&mut self, written: &Written, target: RubyVersion, untagged: Option<Tag<'_>>) {
         let mut in_written = alloc::vec![false; self.symbols.len()];
         let mut wrapped_now = Vec::new();
@@ -366,7 +374,6 @@ impl Arena<'_> {
         });
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn convert_value(&mut self, id: ValueId, source: RubyVersion, target: RubyVersion, untagged: Option<Tag<'_>>) {
         let node = *self.node(id);
         let wrapper = node.flags.intersects(Flags::WRAPPER);
@@ -422,7 +429,6 @@ impl Arena<'_> {
     }
 
     /// The option byte and encoding Ruby `target` writes for a regexp that Ruby `source` wrote.
-    #[allow(clippy::cast_possible_truncation)]
     fn convert_regexp(&mut self, id: ValueId, source: RubyVersion, target: RubyVersion, untagged: Option<Tag<'_>>) {
         let node = *self.node(id);
         let options = node.b as u8;

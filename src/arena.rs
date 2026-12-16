@@ -6,6 +6,16 @@
 //! payload in place, so every shared reference sees the change. There is no
 //! symbol content setter: symbols are interned, so it would rewrite every
 //! identical symbol.
+//!
+//! ```
+//! use marshal_rs::{Arena, dump};
+//!
+//! let mut arena = Arena::builder();
+//! let name = arena.push_string("Alice".to_owned());
+//! let array = arena.push_array(&[name]).unwrap();
+//! arena.set_root(array);
+//! assert!(dump(&arena).starts_with(b"\x04\x08["));
+//! ```
 
 use crate::wire::RubyVersion;
 use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
@@ -146,7 +156,6 @@ impl Node {
 
     /// A `Float` node: its `f64` bits fill the two payload fields.
     #[inline]
-    #[allow(clippy::cast_possible_truncation)] // Low 32 bits go in `a`, high 32 in `b`.
     pub(crate) const fn float(value: f64) -> Self {
         let bits = value.to_bits();
         let mut node = Self::new(Kind::Float);
@@ -217,7 +226,6 @@ pub struct Arena<'a> {
     encoding_blobs: BTreeMap<Cow<'a, [u8]>, u32>,
 }
 
-#[allow(clippy::cast_possible_truncation)]
 impl<'a> Arena<'a> {
     pub(crate) const fn new() -> Self {
         Self {
@@ -376,6 +384,18 @@ impl<'a> Arena<'a> {
     #[inline]
     pub(crate) fn node(&self, id: ValueId) -> &Node {
         &self.nodes[id as usize]
+    }
+
+    /// Exclusive upper bound for symbol ids.
+    #[must_use]
+    pub fn symbol_count(&self) -> usize {
+        self.symbols.len()
+    }
+
+    /// Exclusive upper bound for blob indices.
+    #[must_use]
+    pub fn blob_count(&self) -> usize {
+        self.blobs.len()
     }
 
     #[inline]
@@ -829,7 +849,6 @@ impl Arena<'static> {
 }
 
 /// Construction and mutation. Payloads are owned, so this works on fresh and loaded arenas alike.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
 impl Arena<'_> {
     pub fn push_nil(&mut self) -> ValueId {
         self.push_node(Node::new(Kind::Nil))
@@ -1019,7 +1038,7 @@ impl Arena<'_> {
         self.push_node(node)
     }
 
-    /// A string tagged with an encoding name; names outside the fixed table are kept verbatim.
+    /// A string tagged with an encoding name; names outside the fixed table (including empty names) are kept verbatim.
     pub fn push_str_with_encoding_name(&mut self, bytes: Vec<u8>, encoding_name: &[u8]) -> ValueId {
         let (id, custom) = self.resolve_encoding_name(encoding_name);
         let value = self.push_str_node(bytes, id);
@@ -1276,7 +1295,7 @@ impl Arena<'_> {
     }
 
     fn push_wrapper(&mut self, flag: Flags, class: Vec<u8>, body: ValueId) -> Option<ValueId> {
-        if class.is_empty() {
+        if class.is_empty() || !self.contains(body) {
             return None;
         }
         let class = self.intern_symbol(Cow::Owned(class));
@@ -1426,11 +1445,18 @@ impl Arena<'_> {
         })
     }
 
+    fn can_extend(&self, id: ValueId) -> bool {
+        self.can_carry_extras(id)
+            && self
+                .version
+                .is_none_or(|version| self.extension_refusal(version, id).is_none())
+    }
+
     /// Records `Module#extend`ed `module` on `id` (`TYPE_EXTENDED`), in stream order. Stream order is the reverse
     /// of call order: `obj.extend(A).extend(B)` is `push_extension(B)` then `push_extension(A)`.
     /// `false` if `id` cannot be extended or `module` is empty.
     pub fn push_extension(&mut self, id: ValueId, module: Vec<u8>) -> bool {
-        if module.is_empty() || !self.can_carry_extras(id) {
+        if module.is_empty() || !self.can_extend(id) {
             return false;
         }
         let sym = self.intern_symbol(Cow::Owned(module));
@@ -1438,13 +1464,7 @@ impl Arena<'_> {
     }
 
     pub(crate) fn push_extension_sym(&mut self, id: ValueId, sym: SymId) -> bool {
-        if self.symbol_bytes(sym).is_empty() || !self.can_carry_extras(id) {
-            return false;
-        }
-        if self
-            .version
-            .is_some_and(|version| self.extension_refusal(version, id).is_some())
-        {
+        if self.symbol_bytes(sym).is_empty() || !self.can_extend(id) {
             return false;
         }
         self.nodes[id as usize].flags = self.nodes[id as usize].flags.with(Flags::EXTENDED);
@@ -1457,15 +1477,36 @@ impl Arena<'_> {
     /// On an `Object` it becomes one more member. `false` if either id is not a node, `target` cannot carry
     /// ivars, or `name` is empty.
     pub fn push_extra_ivar(&mut self, target: ValueId, name: &[u8], value: ValueId) -> bool {
-        if name.is_empty() || !self.can_carry_extras(target) || !self.contains(value) {
+        if !self.can_push_extra_ivar(target, name, value) {
             return false;
         }
+        let node = self.nodes[target as usize];
+        if let Some(version) = self.version {
+            if self.ivar_refusal(version, target, name, value).is_some() {
+                return false;
+            }
+            // A class or module reference takes one encoding on 3.3 and later, which a new `E` replaces.
+            if version >= RubyVersion::V2_7
+                && matches!(node.kind, Kind::Class | Kind::Module)
+                && self
+                    .extra_ivars_of(target)
+                    .iter()
+                    .any(|ivar| self.symbol_bytes(ivar.1) != name)
+            {
+                return false;
+            }
+        }
         let sym = self.intern_bytes(name);
-        self.push_extra_ivar_sym(target, sym, value)
+        if node.kind == Kind::Object && !node.flags.intersects(Flags::WRAPPER) {
+            self.push_member(target, sym, value);
+            return true;
+        }
+        self.insert_extra_ivar(target, sym, value);
+        true
     }
 
-    fn can_push_extra_ivar(&self, target: ValueId, sym: SymId, value: ValueId) -> bool {
-        if self.symbol_bytes(sym).is_empty() || !self.can_carry_extras(target) || !self.contains(value) {
+    fn can_push_extra_ivar(&self, target: ValueId, name: &[u8], value: ValueId) -> bool {
+        if name.is_empty() || !self.can_carry_extras(target) || !self.contains(value) {
             return false;
         }
         let node = self.nodes[target as usize];
@@ -1473,7 +1514,7 @@ impl Arena<'_> {
         // emit duplicate or conflicting encoding ivars on dump.
         if matches!(node.kind, Kind::Bytes | Kind::Str | Kind::Regexp) && !node.flags.intersects(Flags::WRAPPER) {
             let value_kind = self.nodes[value as usize].kind;
-            let is_encoding = match self.symbol_bytes(sym) {
+            let is_encoding = match name {
                 b"E" => matches!(value_kind, Kind::True | Kind::False),
                 b"encoding" => matches!(value_kind, Kind::Bytes | Kind::Str),
                 _ => false,
@@ -1482,34 +1523,6 @@ impl Arena<'_> {
                 return false;
             }
         }
-        true
-    }
-
-    pub(crate) fn push_extra_ivar_sym(&mut self, target: ValueId, sym: SymId, value: ValueId) -> bool {
-        if !self.can_push_extra_ivar(target, sym, value) {
-            return false;
-        }
-        let node = self.nodes[target as usize];
-        if let Some(version) = self.version {
-            if self
-                .ivar_refusal(version, target, self.symbol_bytes(sym), value)
-                .is_some()
-            {
-                return false;
-            }
-            // A class or module reference takes one encoding on 3.3 and later, which a new `E` replaces.
-            if version >= RubyVersion::V2_7
-                && matches!(node.kind, Kind::Class | Kind::Module)
-                && self.extra_ivars_of(target).iter().any(|ivar| ivar.1 != sym)
-            {
-                return false;
-            }
-        }
-        if node.kind == Kind::Object && !node.flags.intersects(Flags::WRAPPER) {
-            self.push_member(target, sym, value);
-            return true;
-        }
-        self.insert_extra_ivar(target, sym, value);
         true
     }
 
@@ -1535,12 +1548,12 @@ impl Arena<'_> {
         self.nodes[target as usize].b += 1;
     }
 
-    /// Like [`Self::push_extra_ivar_sym`], but an `Object` keeps the ivar beside its members, as the reader does for
+    /// Like [`Self::push_extra_ivar`], but an `Object` keeps the ivar beside its members, as the reader does for
     /// an `I` wrapper. Used where a stream says the ivar is an extra one (the envelope's `__ivars`), so that it
     /// comes back out as one.
     #[cfg(feature = "serde")]
     pub(crate) fn push_wrapper_ivar_sym(&mut self, target: ValueId, sym: SymId, value: ValueId) -> bool {
-        if !self.can_push_extra_ivar(target, sym, value) {
+        if !self.can_push_extra_ivar(target, self.symbol_bytes(sym), value) {
             return false;
         }
         self.insert_extra_ivar(target, sym, value);
@@ -1751,7 +1764,12 @@ impl Arena<'_> {
     /// [`Arena::set_encoding`] for an encoding known by its name (e.g. `b"Shift_JIS"`); a name outside the fixed
     /// table is kept as it is. `false` if `encoding_name` is empty or `id` cannot carry one.
     pub fn set_encoding_name(&mut self, id: ValueId, encoding_name: &[u8]) -> bool {
-        if encoding_name.is_empty() {
+        if encoding_name.is_empty()
+            || !self
+                .nodes
+                .get(self.resolve(id) as usize)
+                .is_some_and(|node| matches!(node.kind, Kind::Str | Kind::Bytes | Kind::Regexp | Kind::Symbol))
+        {
             return false;
         }
         let (encoding_id, custom) = self.resolve_encoding_name(encoding_name);
@@ -1778,6 +1796,7 @@ impl Arena<'_> {
             Kind::Symbol => {
                 let bytes = Cow::Owned(self.symbol_bytes(node.a).to_vec());
                 updated.a = self.intern_symbol_tagged(bytes, encoding_id, custom);
+                self.wrap_for_version(updated.a);
                 self.nodes[id as usize] = updated;
                 return true;
             }
@@ -1805,7 +1824,6 @@ impl Arena<'_> {
 
     /// Overwrites `id`'s fixnum in place, returning the old value. `None` unless `id` is `Kind::Fixnum` and `value`
     /// is in `-2^30..2^30` (see [`Arena::push_fixnum`]).
-    #[allow(clippy::cast_possible_wrap)]
     pub fn set_fixnum_value(&mut self, id: ValueId, value: i32) -> Option<i32> {
         let id = self.resolve(id);
         let node = self.nodes.get_mut(id as usize)?;

@@ -1,21 +1,3 @@
-//! Load/dump throughput on a synthetic payload shaped like a real game's
-//! data file: a wide array of small objects, each with a handful of string
-//! and integer ivars sharing a small pool of repeated symbol names and
-//! class names (the common case - RPG Maker-style save/map data is
-//! thousands of small records, not one huge one).
-//!
-//! Built synthetically (not from a real game file) so the benchmark has no
-//! external fixture dependency; `examples/fixture_check.rs` is what
-//! exercises real RPG Maker data.
-
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
-#![allow(
-    clippy::cast_possible_wrap,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
 use criterion::{Criterion, criterion_group, criterion_main};
 use marshal_rs::{Arena, dump, load};
 use std::hint::black_box;

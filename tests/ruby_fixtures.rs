@@ -1,42 +1,3 @@
-#![allow(
-    clippy::redundant_clone,
-    reason = "Owned fixture bytes must remain available after loading an arena that may borrow them."
-)]
-//! marshal-rs against data written by real Ruby.
-//!
-//! Every fixture here is produced by a Ruby interpreter when the tests run (`tests/fixtures/generate.rb` with Ruby 4
-//! on `PATH` and with Ruby 1.9.2, 1.9.3, 2.7, 3.3 and 3.4; `tests/fixtures/generate_ruby18.rb` with Ruby 1.8.1 and
-//! 1.8.7), together with a description of what Ruby put in each one. The older Rubies are named by `RUBY181`,
-//! `RUBY187` (also looked for in `C:\Ruby187`), `RUBY192`, `RUBY193`, `RUBY278`, `RUBY333` and `RUBY3412` (any patch
-//! release of 2.7, 3.3 and 3.4). The tests then require:
-//!
-//! * `load` + `dump` to give the fixture back **bit for bit**;
-//! * the same through every serde shape (JSON, JSON with byte arrays, YAML) - except that serde copies shared values
-//!   instead of linking them, so there the dump must only hold the same data;
-//! * the `Arena` to be exactly what Ruby said it is (kinds, values, encodings, names, float bytes);
-//! * Ruby itself - the interpreter that wrote the fixture - to load everything marshal-rs dumps, and see the same
-//!   data (`tests/fixtures/verify.rb`).
-//!
-//! A missing Ruby fails these tests. A machine without one lists what to leave out in `MARSHAL_SKIP_RUBIES` (comma
-//! separated: `4`, `1.8.1`, `1.8.7`, `1.9.2`, `1.9.3`, `2.7`, `3.3`, `3.4`, or `all`); each skipped set prints a note.
-//! Fixtures that fail are listed by name, with the reason, so a
-//! failing run is a bug list.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
-#![allow(
-    clippy::option_if_let_else,
-    reason = "Explicit branches keep the operation readable."
-)]
-#![allow(
-    clippy::too_many_lines,
-    reason = "Keep the complete format operation or test scenario together."
-)]
-#![allow(
-    clippy::tuple_array_conversions,
-    reason = "Named values explain the individual fixture elements."
-)]
 #![cfg(not(miri))]
 
 use marshal_rs::{
@@ -54,12 +15,7 @@ use std::{
 };
 
 /// The first encoding id past the table: no name, and not the custom escape either.
-#[allow(clippy::cast_possible_truncation)]
 const UNKNOWN_ENCODING: u8 = marshal_rs::encoding::ENCODING_NAMES.len() as u8;
-
-// ----------------------------------------------------------------------------------------------------------
-// Fixture sets
-// ----------------------------------------------------------------------------------------------------------
 
 struct Fixture {
     name: String,
@@ -398,9 +354,9 @@ fn report(problems: &[String]) {
     );
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // Round trips
-// ----------------------------------------------------------------------------------------------------------
+
 
 /// Ruby 1.9 writes a binary (ASCII-8BIT) symbol with non-ASCII bytes inside an instance-variable wrapper that has no
 /// variables, and it cannot read such a symbol back. A Marshal round trip keeps the wrapper; the serde envelope and the
@@ -678,9 +634,9 @@ fn yaml_round_trips_and_ruby_loads_them() {
     serde_shape("yaml", through_yaml);
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // What Ruby says is in the fixtures
-// ----------------------------------------------------------------------------------------------------------
+
 
 fn check(value: ValueRef<'_, '_>, desc: &Value, at: &str) -> Result<(), String> {
     let kind = desc["t"].as_str().unwrap();
@@ -941,6 +897,11 @@ fn check_class(value: ValueRef<'_, '_>, desc: &Value, at: &str) -> Result<(), St
             value.class_name(),
             from_hex(hex)
         )),
+        None if value.class_name().is_some()
+            && !(value.compare_by_identity() && value.class_name() == Some(b"Hash")) =>
+        {
+            Err(format!("{at}: unexpected class {:?}", value.class_name()))
+        }
         _ => Ok(()),
     }
 }
@@ -964,9 +925,9 @@ fn arenas_hold_exactly_what_ruby_wrote() {
     assert!(checked == 0 || checked > 100, "only {checked} fixtures were described");
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // Floats
-// ----------------------------------------------------------------------------------------------------------
+
 
 /// Ruby 1.8 really does write floats this way: 17 digits, a NUL, and raw mantissa bytes.
 #[test]
@@ -1085,9 +1046,9 @@ fn synthetic_floats_in_an_array_keep_their_links() {
     }
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // Names, and the rest of the API on real data
-// ----------------------------------------------------------------------------------------------------------
+
 
 /// Names that are not UTF-8 are carried as `{"__base64": ...}` instead of being rejected or replaced.
 #[test]
@@ -1226,9 +1187,9 @@ fn encodings_come_back_by_name() {
     );
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // Encodings: carried by symbols, and changed through the API - Ruby is the oracle for the bytes
-// ----------------------------------------------------------------------------------------------------------
+
 
 fn ruby_set() -> Option<&'static Set> {
     sets().iter().find(|set| set.label == "ruby")
@@ -1430,9 +1391,9 @@ fn the_reader_reports_a_symbols_encoding() {
     }
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // Every encoding Ruby knows
-// ----------------------------------------------------------------------------------------------------------
+
 
 fn slug(name: &str) -> String {
     name.chars()
@@ -1598,9 +1559,9 @@ fn unknown_encoding_names_are_kept_and_shared() {
     assert_eq!(dump(&load(&dump(&changed)).unwrap()), dump(&changed));
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // The builder API against Ruby: every described value, built from its description, dumps to Ruby's bytes
-// ----------------------------------------------------------------------------------------------------------
+
 
 /// Little-endian magnitude of a decimal number.
 fn decimal_to_le(digits: &str) -> Vec<u8> {
@@ -1788,9 +1749,9 @@ fn values_built_with_the_api_dump_like_ruby() {
     assert!(compared == 0 || compared > 250, "only {compared} fixtures were built");
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // The mutating API against Ruby: change a loaded value, get what Ruby writes for the changed one
-// ----------------------------------------------------------------------------------------------------------
+
 
 fn element(arena: &Arena<'_>, index: usize) -> u32 {
     ValueRef::root(arena).at(index).unwrap().id()
@@ -2091,9 +2052,9 @@ fn refused_changes_leave_the_value_alone() {
     });
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // Core classes: what they are in the stream
-// ----------------------------------------------------------------------------------------------------------
+
 
 /// Time, Range, exceptions, Set, Rational, Complex, Encoding: loaded as the plain objects and wrappers they are in
 /// Marshal's own format - nothing is interpreted - and kept exactly.
@@ -2171,9 +2132,9 @@ fn core_classes_are_what_marshal_writes_for_them() {
     );
 }
 
-// ----------------------------------------------------------------------------------------------------------
+
 // Damaged fixtures: nothing panics, and whatever still loads dumps to something that loads to the same dump
-// ----------------------------------------------------------------------------------------------------------
+
 
 /// Runs `accepts.rb` on the streams in `dir`: whether Ruby's `Marshal.load` reads each one whole, by file name.
 fn ruby_accepts(set: &Set, dir: &Path) -> HashMap<String, bool> {

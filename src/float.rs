@@ -1,5 +1,16 @@
 //! Float text, written and read as the Rubies do (`w_float`, `save_mantissa` and `load_mantissa` in Ruby's
 //! `marshal.c`).
+//!
+//! This module is internal. Its effect shows in what [`dump`](crate::dump()) writes for a float.
+//!
+//! ```
+//! use marshal_rs::{Arena, dump};
+//!
+//! let mut arena = Arena::builder();
+//! let number = arena.push_f64(1.5);
+//! arena.set_root(number);
+//! assert_eq!(dump(&arena), b"\x04\x08f\x081.5");
+//! ```
 
 use crate::wire::RubyVersion;
 use alloc::{format, vec::Vec};
@@ -43,7 +54,6 @@ impl Write for Scratch {
 }
 
 /// The 53-bit mantissa of a finite, non-zero `value` with its top bit set, and the exponent `frexp` gives it.
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 const fn decompose(value: f64) -> (u64, i32) {
     let bits = value.to_bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32;
@@ -57,7 +67,6 @@ const fn decompose(value: f64) -> (u64, i32) {
 }
 
 /// 2 to the power `exponent`, which is between -1022 and 1023.
-#[allow(clippy::cast_sign_loss)]
 const fn pow2(exponent: i32) -> f64 {
     f64::from_bits(((exponent + 1023) as u64) << 52)
 }
@@ -125,7 +134,6 @@ pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
 
     // Where the decimal point goes, counted from the first digit.
     let point = exponent + 1;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let count_i = count as i32;
     let exponential = if seventeen {
         !(-4..17).contains(&exponent)
@@ -138,7 +146,6 @@ pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
     if value < 0.0 {
         text.push(b'-');
     }
-    #[allow(clippy::cast_sign_loss)]
     if exponential {
         text.push(digits[0]);
         if digits.len() > 1 {
@@ -170,7 +177,6 @@ pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
 
 /// The mantissa tail Ruby 1.9.2 and earlier append after 17-digit text (`save_mantissa`): the low 16 bits of the
 /// mantissa, without a trailing zero byte. `None` when there is none, which includes every special value.
-#[allow(clippy::cast_possible_truncation)]
 pub fn tail(value: f64) -> Option<Vec<u8>> {
     if !value.is_finite() || value == 0.0 {
         return None;
@@ -304,7 +310,6 @@ fn leading_number(text: &[u8], version: RubyVersion) -> (f64, usize) {
 /// The magnitude Ruby's `strtod` reads from a hexadecimal number whose digits start at `at` (after `0x`), and where it
 /// ends; `None` where it reads nothing at all. A port of Ruby's code, which accumulates the digits in a double: 1.9.2's,
 /// then the one of 1.9.3 to 3.3 (a point needs a digit after it, and a fraction needs an exponent), then 3.4's.
-#[allow(clippy::suboptimal_flops)] // One rounding per operation, as in Ruby.
 fn hex_number(text: &[u8], mut at: usize, version: RubyVersion) -> Option<(f64, usize)> {
     let digit = |at: usize| text.get(at).and_then(|&b| char::from(b).to_digit(16)).map(f64::from);
 
@@ -414,7 +419,6 @@ fn p_exponent(text: &[u8], mut at: usize, stop: impl Fn(i64, i64) -> bool) -> Op
 }
 
 /// `value * 2^exponent` for any `exponent`, rounded once to the nearest double (ties to even), as C's `ldexp`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn scale(value: f64, exponent: i64) -> f64 {
     if value == 0.0 || !value.is_finite() {
         return value;
@@ -454,7 +458,6 @@ fn with_tail(value: f64, tail: &[u8], version: RubyVersion) -> f64 {
             value
         };
     }
-    #[allow(clippy::cast_precision_loss)] // 37 bits
     let (mut sum, exponent) = if value == 0.0 {
         (0.0, 0)
     } else {
@@ -464,7 +467,6 @@ fn with_tail(value: f64, tail: &[u8], version: RubyVersion) -> f64 {
     let mut scale = 0;
     for chunk in tail.chunks(4) {
         let word = chunk.iter().fold(0u32, |word, &byte| word << 8 | u32::from(byte));
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         {
             scale -= 8 * chunk.len() as i32;
         }
@@ -474,7 +476,6 @@ fn with_tail(value: f64, tail: &[u8], version: RubyVersion) -> f64 {
         }
         sum += ldexp(f64::from(word), scale);
     }
-    #[allow(clippy::cast_possible_wrap)]
     let magnitude = ldexp(sum, exponent - (53 - TAIL_BITS as i32));
     if value < 0.0 { -magnitude } else { magnitude }
 }

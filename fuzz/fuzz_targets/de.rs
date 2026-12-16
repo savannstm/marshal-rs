@@ -1,5 +1,6 @@
 //! Arbitrary JSON and CBOR into the serde envelope: whatever it accepts must dump to a stream that loads and dumps to
 //! the same bytes. CBOR has real byte strings, which reach the envelope's `visit_bytes` paths that JSON never calls.
+
 use marshal_rs::{Arena, dump, load};
 use serde::Deserialize;
 

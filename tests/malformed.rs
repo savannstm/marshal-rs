@@ -1,5 +1,3 @@
-//! Regression tests for what fuzzing (`fuzz/`) found: hostile input that used to overflow the stack,
-//! hang or panic, and must be an error (or a normal result) instead.
 #![cfg(feature = "alloc")]
 
 #[cfg(feature = "serde")]
@@ -184,10 +182,6 @@ fn comparing_a_cyclic_array_with_itself_terminates() {
 }
 
 /// A bignum of `len` bytes (a whole number of words).
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
 fn bignum_of(len: usize) -> Vec<u8> {
     assert!(len % 2 == 0 && (256..=65535).contains(&(len / 2)));
     let words = (len / 2) as u16;

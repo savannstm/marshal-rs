@@ -1,4 +1,3 @@
-//! Streams the fuzz targets found. Each must load and dump back to the same bytes.
 #![cfg(feature = "alloc")]
 
 use marshal_rs::{dump, load};

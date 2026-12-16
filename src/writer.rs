@@ -1,11 +1,21 @@
 //! Low-level, allocation-free Marshal byte emission. The mirror of [`crate::reader::Reader`];
 //! it does no symbol or object-link deduplication (that is `dump`'s job).
+//!
+//! ```
+//! use marshal_rs::writer::{SliceSink, Writer};
+//!
+//! let mut buffer = [0; 16];
+//! let mut writer = Writer::new(SliceSink::new(&mut buffer));
+//! writer.write_header()?;
+//! writer.write_fixnum(300)?;
+//! assert_eq!(writer.into_inner().written(), b"\x04\x08i\x02\x2c\x01");
+//! # Ok::<(), marshal_rs::WriteError>(())
+//! ```
 
 use crate::wire::{self, Tag};
 use core::fmt;
 
 /// Destination for emitted bytes: a fixed slice ([`SliceSink`]) or, under `alloc`, a `Vec<u8>`.
-#[allow(clippy::missing_errors_doc)]
 pub trait Sink {
     type Error;
     fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
@@ -68,6 +78,17 @@ impl Sink for alloc::vec::Vec<u8> {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl Sink for &mut alloc::vec::Vec<u8> {
+    type Error = core::convert::Infallible;
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), core::convert::Infallible> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
 /// A thin wrapper adapting `std::io::Write` to [`Sink`].
 #[cfg(feature = "std")]
 pub struct IoSink<W>(pub W);
@@ -87,11 +108,6 @@ pub struct Writer<S: Sink> {
     sink: S,
 }
 
-#[allow(
-    clippy::missing_errors_doc,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap
-)]
 impl<S: Sink> Writer<S> {
     pub const fn new(sink: S) -> Self {
         Self { sink }

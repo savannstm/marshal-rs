@@ -332,8 +332,8 @@ Ruby 1.8.1, and RPG Maker XP's own interpreter was not tested.
 
 ## In marshal-rs
 
-Versions are opt-in: `load`, `load_many`, `Arena::builder` and `dump` follow none, and `dump` never reads the version an
-arena has. See [the README](../README.md#ruby-versions) for the API.
+Versions are opt-in: `load`, `load_many`, `Arena::builder` and `dump` follow none, and `dump` reads an arena's version
+only to choose float text formatting (17 digits up to 1.9.2, shortest round-trip after). See [the README](../README.md#ruby-versions) for the API.
 
 ### `load_as`
 

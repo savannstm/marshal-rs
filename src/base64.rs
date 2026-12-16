@@ -1,4 +1,15 @@
 //! Standard-alphabet, padded base64: how the serde envelope carries binary payloads.
+//!
+//! This module is internal. Its effect shows in a serialized binary string.
+//!
+//! ```
+//! use marshal_rs::Arena;
+//!
+//! let mut arena = Arena::builder();
+//! let bytes = arena.push_bytes(vec![0xff]);
+//! arena.set_root(bytes);
+//! assert_eq!(serde_json::to_string(&arena).unwrap(), r#"{"__type":"bytes","__value":"/w=="}"#);
+//! ```
 
 use alloc::{string::String, vec::Vec};
 

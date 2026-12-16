@@ -1,6 +1,3 @@
-//! The envelope's less common shapes from the JSON side: nesting limits, keys that are not part of the format,
-//! buffering when `__type` is not first, and names that are malformed or carry an encoding.
-
 #![cfg(feature = "serde")]
 
 use marshal_rs::{Arena, ValueRef, dump};
@@ -357,4 +354,28 @@ fn a_mantissa_only_an_older_ruby_takes_survives_the_envelope() {
     let back: marshal_rs::Arena<'static> = serde_json::from_str(&json).expect("reads its own JSON");
 
     assert_eq!(marshal_rs::dump(&back), bytes);
+}
+
+#[test]
+fn nested_name_objects_are_rejected() {
+    for json in [
+        r#"{"__type":"object","__class":{"__name":{"__name":"A"}},"__members":[]}"#,
+        r#"{"__type":"object","__class":{"__name":"A","__encoding":{"__encoding":"UTF-8"}},"__members":[]}"#,
+    ] {
+        assert!(error_of(json).contains("a bare name object has only"), "{json}");
+    }
+}
+
+#[test]
+fn linked_float_mantissa_tail_counts_against_serialization_budget() {
+    let mut arena = Arena::builder();
+    let mut text = b"1.5\0".to_vec();
+    text.resize(text.len() + 4096, 1);
+    let float = arena.push_float(text);
+    let links = vec![float; 5000];
+    let array = arena.push_array(&links).unwrap();
+    arena.set_root(array);
+
+    let err = serde_json::to_string(&arena).unwrap_err().to_string();
+    assert!(err.contains("too much data to serialize"), "{err}");
 }

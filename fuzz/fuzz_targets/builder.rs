@@ -1,13 +1,6 @@
 //! Drives the builder and mutation API with arbitrary ids, indexes and kinds: whatever it accepts must
 //! dump, and the dump must load again and dump to the same bytes. Also round-trips the bignum conversions.
-#![allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
-#![allow(
-    clippy::cast_possible_wrap,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
+
 use marshal_rs::bignum::{decimal_to_le_bytes, le_bytes_to_decimal};
 use marshal_rs::{Arena, RubyVersion, dump, load, load_as};
 
@@ -53,11 +46,23 @@ fn bignum(data: &[u8]) {
     }
 }
 
+fn f64_from_slice(tail: &[u8]) -> f64 {
+    let mut bits = [0u8; 8];
+    let n = tail.len().min(8);
+    bits[..n].copy_from_slice(&tail[..n]);
+    f64::from_le_bytes(bits)
+}
+
+#[allow(clippy::too_many_lines)]
 fn build(data: &[u8]) {
-    let mut arena = Arena::builder();
+    let mut arena = match data.first().copied().unwrap_or(0) % 9 {
+        0 => Arena::builder(),
+        v => Arena::builder_for(VERSIONS[(v - 1) as usize]),
+    };
     // The Ruby to convert the finished arena to.
     let mut conversion = None;
-    for op in data.chunks(4) {
+    let ops = data.get(1..).unwrap_or_default();
+    for (i, op) in ops.chunks(4).enumerate() {
         let [kind, a, b, c] = [
             op[0],
             *op.get(1).unwrap_or(&0),
@@ -66,7 +71,22 @@ fn build(data: &[u8]) {
         ];
         // Ids are small on purpose, so most of them are real nodes and some are not.
         let (a, b, c) = (u32::from(a) % 24, u32::from(b) % 24, u32::from(c) % 24);
-        let name = vec![b'A' + (a % 4) as u8];
+        let name = match a % 8 {
+            0 => b"A".to_vec(),
+            1 => b"B".to_vec(),
+            2 => b"Hash".to_vec(),
+            3 => "é".as_bytes().to_vec(),
+            4 => vec![0xff, 0xfe],
+            5 => Vec::new(),
+            _ => vec![b'A' + (a % 4) as u8],
+        };
+        let ivar_name: &[u8] = match c % 5 {
+            0 => b"@z",
+            1 => b"E",
+            2 => b"encoding",
+            3 => b"K",
+            _ => b"",
+        };
         match kind % 60 {
             0 => drop(arena.push_nil()),
             1 => drop(arena.push_fixnum(a as i32 - 12)),
@@ -83,7 +103,7 @@ fn build(data: &[u8]) {
             12 => drop(arena.set_user_class(a, name)),
             13 => drop(arena.set_user_defined(a, name)),
             14 => drop(arena.push_extension(a, name)),
-            15 => drop(arena.push_extra_ivar(a, b"@z", b)),
+            15 => drop(arena.push_extra_ivar(a, ivar_name, b)),
             16 => drop(arena.set_array_value(a, b as usize % 4, c)),
             17 => drop(arena.set_hash_value(a, b as usize % 4, c)),
             18 => drop(arena.set_member_value(a, b"a", b)),
@@ -128,13 +148,10 @@ fn build(data: &[u8]) {
             52 => drop(arena.take_module_path(a)),
             53 => drop(arena.push_symbol_with_encoding(name, c as u8)),
             54 => drop(arena.push_str_with_encoding(name, c as u8)),
-            // Any bit pattern, so NaN, infinities, subnormals and huge exponents all get formatted.
-            55 => drop(arena.push_f64(f64::from(f32::from_bits(u32::from_le_bytes([
-                op[0],
-                *op.get(1).unwrap_or(&0),
-                *op.get(2).unwrap_or(&0),
-                *op.get(3).unwrap_or(&0),
-            ]))))),
+            // Any bit pattern, so NaN, infinities, subnormals, mantissa tails and huge exponents all get formatted.
+            55 => {
+                let _ = arena.push_f64(f64_from_slice(&ops[i * 4 + 1..]));
+            }
             56 => drop(arena.set_compare_by_identity(a)),
             57 => conversion = Some((VERSIONS[a as usize % 8], (b % 2 == 0).then_some(&b"UTF-8"[..]))),
             58 => arena = arena.into_owned(),
