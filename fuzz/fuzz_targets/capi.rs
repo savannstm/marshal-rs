@@ -229,7 +229,7 @@ fn many(data: &[u8], version: Option<u32>) {
 /// loads and dumps to the same bytes.
 fn mutate(data: &[u8]) {
     let version = (data.first().copied().unwrap_or(0) % 9).checked_sub(1).map(u32::from);
-    let arena = version.map_or_else(mrs_arena_new, mrs_arena_new_as);
+    let arena = version.map_or_else(|| mrs_arena_new(), |version| mrs_arena_new_as(version));
     // SAFETY: just returned, non-null, and only used here until it is freed below.
     let built = unsafe { &mut *arena };
     for op in data.get(1..).unwrap_or_default().chunks(4).take(128) {

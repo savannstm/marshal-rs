@@ -78,7 +78,7 @@ impl SymbolTable for alloc::vec::Vec<Span> {
     #[inline]
     // Plain `self.get` would resolve to this trait method (u32 index), so the slice is needed.
     // Stable clippy doesn't know this nightly lint, so `unknown_lints` covers that case.
-    #[allow(clippy::unnecessary_as_slice)]
+    #[allow(unknown_lints, clippy::unnecessary_as_slice)]
     fn get(&self, idx: u32) -> Option<Span> {
         self.as_slice().get(idx as usize).copied()
     }
