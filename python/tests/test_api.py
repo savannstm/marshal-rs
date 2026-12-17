@@ -22,6 +22,11 @@ class PublicApiTests(unittest.TestCase):
                 for dunder in (n for n in names if n.startswith("__") and n.endswith("__")):
                     self.assertTrue(hasattr(cls, dunder), f"{node.name}.{dunder} missing at runtime")
 
+    def test_enums_match_the_core(self):
+        self.assertEqual([int(kind) for kind in m.Kind], list(range(m.KIND_COUNT)))
+        self.assertEqual(sorted(int(tag) for tag in m.Tag), list(m.TAG_BYTES))
+        self.assertEqual([version.value for version in m.RubyVersion], m.RUBY_VERSIONS)
+
     def test_representations(self):
         a = m.Arena()
         examples = [

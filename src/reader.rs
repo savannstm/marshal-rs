@@ -29,6 +29,9 @@ pub struct Span {
 /// Storage for the symbol table that `SymLink` back-references index into.
 /// Implemented for a fixed slice ([`FixedSymbolTable`]) and, under `alloc`, for `Vec<Span>`.
 pub trait SymbolTable {
+    /// # Errors
+    ///
+    /// Returns a [`ReadError`] if the table has no room for the span.
     fn push(&mut self, span: Span) -> Result<u32, ReadError>;
     fn get(&self, idx: u32) -> Option<Span>;
 }
@@ -75,6 +78,7 @@ impl SymbolTable for alloc::vec::Vec<Span> {
     #[inline]
     // Plain `self.get` would resolve to this trait method (u32 index), so the slice is needed.
     // Stable clippy doesn't know this nightly lint, so `unknown_lints` covers that case.
+    #[allow(clippy::unnecessary_as_slice)]
     fn get(&self, idx: u32) -> Option<Span> {
         self.as_slice().get(idx as usize).copied()
     }
@@ -191,6 +195,39 @@ pub enum ReadError {
     },
 }
 
+impl ReadError {
+    /// A stable `snake_case` name for the variant, shared by the WASM and Python bindings.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::UnexpectedEof { .. } => "unexpected_eof",
+            Self::InvalidHeader => "invalid_header",
+            Self::InvalidTag { .. } => "invalid_tag",
+            Self::SymbolTableFull => "symbol_table_full",
+            Self::UnknownSymbolLink { .. } => "unknown_symbol_link",
+            Self::UnknownObjectLink { .. } => "unknown_object_link",
+            Self::LengthOverflow => "length_overflow",
+            Self::NegativeLength { .. } => "negative_length",
+            Self::TrailingData { .. } => "trailing_data",
+            Self::Unsupported(_) => "unsupported",
+            Self::EmptyName { .. } => "empty_name",
+        }
+    }
+
+    /// The byte offset the error carries, for the variants that have one.
+    #[must_use]
+    pub const fn offset(&self) -> Option<usize> {
+        match *self {
+            Self::UnexpectedEof { offset }
+            | Self::InvalidTag { offset, .. }
+            | Self::NegativeLength { offset, .. }
+            | Self::TrailingData { offset }
+            | Self::EmptyName { offset } => Some(offset),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -287,6 +324,110 @@ pub struct Reader<'a, 'b> {
     last_encoding: SymbolEncoding<'a>,
     last_wrapped: bool,
     version: Option<RubyVersion>,
+    /// Names the last symbol's wrapper gave and then overrode: see [`Reader::shadowed_names`].
+    #[cfg(feature = "alloc")]
+    shadowed: alloc::vec::Vec<&'a [u8]>,
+}
+
+/// A [`Reader`] that outlives its borrows.
+///
+/// It holds a symbol table and a [`ReaderState`] that each [`Self::step`] resumes from and saves again. It keeps no
+/// input, so every call is given the same buffer. After a failed read it stays failed, since its position is then
+/// inside a token.
+#[cfg(feature = "alloc")]
+pub struct ResumableReader {
+    symbols: alloc::vec::Vec<Span>,
+    capacity: usize,
+    state: ReaderState,
+    failed: Option<ReadError>,
+}
+
+/// The symbol table of a [`ResumableReader`]: a `Vec` that refuses to grow past a limit.
+#[cfg(feature = "alloc")]
+struct Capped<'t> {
+    spans: &'t mut alloc::vec::Vec<Span>,
+    capacity: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl SymbolTable for Capped<'_> {
+    #[inline]
+    fn push(&mut self, span: Span) -> Result<u32, ReadError> {
+        if self.spans.len() >= self.capacity {
+            return Err(ReadError::SymbolTableFull);
+        }
+        SymbolTable::push(self.spans, span)
+    }
+
+    #[inline]
+    fn get(&self, idx: u32) -> Option<Span> {
+        SymbolTable::get(self.spans, idx)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl ResumableReader {
+    /// Starts after the header of `buf`, keeping at most `capacity` symbols (any number for `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadError`] if `buf` has no valid header.
+    pub fn new(buf: &[u8], capacity: Option<usize>) -> Result<Self, ReadError> {
+        let mut symbols = alloc::vec::Vec::new();
+        let state = Reader::new(buf, &mut symbols)?.checkpoint();
+        Ok(Self {
+            symbols,
+            capacity: capacity.unwrap_or(usize::MAX),
+            state,
+            failed: None,
+        })
+    }
+
+    /// The first error a step returned, if any.
+    #[inline]
+    #[must_use]
+    pub const fn failed(&self) -> Option<ReadError> {
+        self.failed
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn state(&self) -> &ReaderState {
+        &self.state
+    }
+
+    #[inline]
+    pub const fn state_mut(&mut self) -> &mut ReaderState {
+        &mut self.state
+    }
+
+    /// Runs `op` from where the last step ended, on the `buf` the reader was made with.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `op`, or the first one again after a failure.
+    pub fn step<T>(
+        &mut self,
+        buf: &[u8],
+        op: impl FnOnce(&mut Reader<'_, '_>) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let mut table = Capped {
+            spans: &mut self.symbols,
+            capacity: self.capacity,
+        };
+        let result = Reader::resume(buf, &mut table, &self.state).and_then(|mut reader| {
+            let value = op(&mut reader)?;
+            self.state = reader.checkpoint();
+            Ok(value)
+        });
+        if let Err(error) = result {
+            self.failed = Some(error);
+        }
+        result
+    }
 }
 
 impl<'a, 'b> Reader<'a, 'b> {
@@ -296,7 +437,8 @@ impl<'a, 'b> Reader<'a, 'b> {
         let mut name = None;
         let encoding = match self.last_encoding {
             SymbolEncoding::Named(bytes) => {
-                // Named encodings always borrow a chunk of this input, whose length fits in i32.
+                // Invariant: `Named` is only set from `read_chunk` on `self.buf`, so the name lies inside `buf` (the
+                // pointer difference is in range) and, as `new` caps `buf` at `i32::MAX` bytes, both casts fit in `u32`.
                 name = Some(Span {
                     offset: (bytes.as_ptr() as usize - self.buf.as_ptr() as usize) as u32,
                     len: bytes.len() as u32,
@@ -319,17 +461,22 @@ impl<'a, 'b> Reader<'a, 'b> {
     }
 
     /// Resume on the same input and symbol table used at the checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadError`] if the header is invalid or `state` does not fit `buf`.
     pub fn resume(buf: &'a [u8], symbols: &'b mut dyn SymbolTable, state: &ReaderState) -> Result<Self, ReadError> {
         let mut reader = Self::new(buf, symbols)?;
-        if state.pos > buf.len() {
+        // The saved name is a span of the input too, which a state of another buffer may not fit.
+        let name_fits = state
+            .name
+            .is_none_or(|span| (span.offset as usize).saturating_add(span.len as usize) <= buf.len());
+        if state.pos > buf.len() || !name_fits {
             return Err(ReadError::LengthOverflow);
         }
         reader.pos = state.pos;
         reader.last_symbol = state.last_symbol;
-        reader.last_encoding = state.name.map_or(state.encoding, |span| {
-            let start = span.offset as usize;
-            SymbolEncoding::Named(&buf[start..start + span.len as usize])
-        });
+        reader.last_encoding = state.last_symbol_encoding(buf);
         reader.last_wrapped = state.wrapped;
         reader.version = state.version;
         Ok(reader)
@@ -337,6 +484,10 @@ impl<'a, 'b> Reader<'a, 'b> {
 
     /// Validates the 2-byte `\x04\x08` header and returns a reader positioned
     /// just after it. `symbols` must be empty: spans left from another stream would answer this one's links.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadError`] if the header is invalid.
     pub fn new(buf: &'a [u8], symbols: &'b mut dyn SymbolTable) -> Result<Self, ReadError> {
         let Some(&[major, minor]) = buf.first_chunk::<2>() else {
             return Err(ReadError::InvalidHeader);
@@ -357,6 +508,8 @@ impl<'a, 'b> Reader<'a, 'b> {
             last_encoding: SymbolEncoding::Bare,
             last_wrapped: false,
             version: None,
+            #[cfg(feature = "alloc")]
+            shadowed: alloc::vec::Vec::new(),
         })
     }
 
@@ -390,6 +543,13 @@ impl<'a, 'b> Reader<'a, 'b> {
     #[must_use]
     pub const fn last_symbol_encoding(&self) -> SymbolEncoding<'a> {
         self.last_encoding
+    }
+
+    /// The `encoding` strings of the last symbol's wrapper that a later instance variable overrode, in stream order.
+    /// Each is still an object with a slot in the object-link table.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn shadowed_names(&self) -> &[&'a [u8]] {
+        &self.shadowed
     }
 
     /// Whether the symbol the last token resolved was inside a `TYPE_IVAR` with no instance variables, as Ruby 1.9
@@ -513,6 +673,8 @@ impl<'a, 'b> Reader<'a, 'b> {
     fn read_unique(&mut self) -> Result<&'a [u8], ReadError> {
         self.last_encoding = SymbolEncoding::Bare;
         self.last_wrapped = false;
+        #[cfg(feature = "alloc")]
+        self.shadowed.clear();
         let tag = self.read_tag()?;
         if tag != Tag::Ivar {
             let bytes = self.read_symbol_body(tag)?;
@@ -541,6 +703,10 @@ impl<'a, 'b> Reader<'a, 'b> {
             }
             // Ruby 1.9 and later look an encoding name up as a C string, which must be a string without a NUL.
             let c_string = self.version.is_some_and(|version| !version.is_1_8());
+            #[cfg(feature = "alloc")]
+            if let SymbolEncoding::Named(overridden) = encoding {
+                self.shadowed.push(overridden);
+            }
             encoding = match (self.read_tag()?, name) {
                 (Tag::True, b"E") => SymbolEncoding::Utf8,
                 (Tag::False, b"E") => SymbolEncoding::UsAscii,
@@ -615,6 +781,10 @@ impl<'a, 'b> Reader<'a, 'b> {
 
     /// Reads a symbol where the format requires one (a member or instance-variable name), resolving
     /// a `SymLink` and accepting the encoding wrapper Ruby puts around non-ASCII names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadError`] if the input is truncated or malformed.
     pub fn next_symbol(&mut self) -> Result<&'a [u8], ReadError> {
         if self.version.is_some_and(RubyVersion::is_1_8) && self.buf.get(self.pos) == Some(&Tag::Ivar.byte()) {
             return Err(ReadError::Unsupported(
@@ -627,11 +797,20 @@ impl<'a, 'b> Reader<'a, 'b> {
     /// Reads the ivar-count + pairs that follow an [`Token::BeginIvar`]'s
     /// fully-resolved wrapped value. The caller then reads that many
     /// (symbol, value) pairs itself via [`Reader::next`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadError`] if the input is truncated or malformed.
     pub fn next_ivar_count(&mut self) -> Result<u32, ReadError> {
         self.read_count()
     }
 
     /// Reads the next token. There is no end-of-stream token; the caller tracks how many are due.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ReadError`] if the input is truncated or malformed.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Token<'a>, ReadError> {
         match self.read_tag()? {
             Tag::Nil => Ok(Token::Nil),

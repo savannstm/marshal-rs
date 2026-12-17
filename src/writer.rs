@@ -18,6 +18,9 @@ use core::fmt;
 /// Destination for emitted bytes: a fixed slice ([`SliceSink`]) or, under `alloc`, a `Vec<u8>`.
 pub trait Sink {
     type Error;
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
 }
 
@@ -78,14 +81,12 @@ impl Sink for alloc::vec::Vec<u8> {
     }
 }
 
-#[cfg(feature = "alloc")]
-impl Sink for &mut alloc::vec::Vec<u8> {
-    type Error = core::convert::Infallible;
+impl<S: Sink + ?Sized> Sink for &mut S {
+    type Error = S::Error;
 
     #[inline]
-    fn write(&mut self, bytes: &[u8]) -> Result<(), core::convert::Infallible> {
-        self.extend_from_slice(bytes);
-        Ok(())
+    fn write(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
+        (**self).write(bytes)
     }
 }
 
@@ -117,26 +118,41 @@ impl<S: Sink> Writer<S> {
         self.sink
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_header(&mut self) -> Result<(), S::Error> {
         self.sink.write(&[wire::MAJOR_VERSION, wire::MINOR_VERSION])
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_byte(&mut self, byte: u8) -> Result<(), S::Error> {
         self.sink.write(core::slice::from_ref(&byte))
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
         self.sink.write(bytes)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_tag(&mut self, tag: Tag) -> Result<(), S::Error> {
         self.write_byte(tag.byte())
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_int(&mut self, value: i32) -> Result<(), S::Error> {
         let mut buf = [0u8; 5];
@@ -145,27 +161,54 @@ impl<S: Sink> Writer<S> {
     }
 
     /// Writes a length as a packed int. Lengths above `i32::MAX` are not representable in the format.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len` is above `i32::MAX`, rather than write a negative length.
+    ///
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_len(&mut self, len: u32) -> Result<(), S::Error> {
+        assert!(len as usize <= wire::MAX_LEN, "length above i32::MAX");
         self.write_int(len as i32)
     }
 
+    /// # Panics
+    ///
+    /// Panics if `bytes` is longer than `i32::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
+        // Checked before the cast: `as u32` would wrap a 4 GiB slice to a small length.
+        assert!(bytes.len() <= wire::MAX_LEN, "length above i32::MAX");
         self.write_len(bytes.len() as u32)?;
         self.write_bytes(bytes)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_nil(&mut self) -> Result<(), S::Error> {
         self.write_tag(Tag::Nil)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_bool(&mut self, value: bool) -> Result<(), S::Error> {
         self.write_tag(if value { Tag::True } else { Tag::False })
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_fixnum(&mut self, value: i32) -> Result<(), S::Error> {
         self.write_tag(Tag::Fixnum)?;
@@ -173,6 +216,14 @@ impl<S: Sink> Writer<S> {
     }
 
     /// `magnitude_le` is the absolute value, little-endian. An odd length is padded with a zero byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the magnitude is longer than `i32::MAX` words.
+    ///
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     pub fn write_bignum(&mut self, negative: bool, magnitude_le: &[u8]) -> Result<(), S::Error> {
         self.write_tag(Tag::Bignum)?;
         self.write_byte(if negative {
@@ -181,6 +232,7 @@ impl<S: Sink> Writer<S> {
             wire::SIGN_POSITIVE
         })?;
         let word_len = magnitude_le.len().div_ceil(2);
+        assert!(word_len <= wire::MAX_LEN, "length above i32::MAX");
         self.write_len(word_len as u32)?;
         self.write_bytes(magnitude_le)?;
         if magnitude_le.len() % 2 == 1 {
@@ -189,18 +241,27 @@ impl<S: Sink> Writer<S> {
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_float(&mut self, ascii: &[u8]) -> Result<(), S::Error> {
         self.write_tag(Tag::Float)?;
         self.write_chunk(ascii)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_string_bytes(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
         self.write_tag(Tag::String)?;
         self.write_chunk(bytes)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_regexp(&mut self, source: &[u8], options: u8) -> Result<(), S::Error> {
         self.write_tag(Tag::Regexp)?;
@@ -208,58 +269,88 @@ impl<S: Sink> Writer<S> {
         self.write_byte(options)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_class_name(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
         self.write_tag(Tag::Class)?;
         self.write_chunk(bytes)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_module_name(&mut self, bytes: &[u8], old: bool) -> Result<(), S::Error> {
         self.write_tag(if old { Tag::ModuleOld } else { Tag::Module })?;
         self.write_chunk(bytes)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_symbol_new(&mut self, bytes: &[u8]) -> Result<(), S::Error> {
         self.write_tag(Tag::Symbol)?;
         self.write_chunk(bytes)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_symbol_link(&mut self, idx: u32) -> Result<(), S::Error> {
         self.write_tag(Tag::SymLink)?;
         self.write_len(idx)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_object_link(&mut self, idx: u32) -> Result<(), S::Error> {
         self.write_tag(Tag::Link)?;
         self.write_len(idx)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_array_header(&mut self, len: u32) -> Result<(), S::Error> {
         self.write_tag(Tag::Array)?;
         self.write_len(len)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_hash_header(&mut self, len: u32, has_default: bool) -> Result<(), S::Error> {
         self.write_tag(if has_default { Tag::HashDefault } else { Tag::Hash })?;
         self.write_len(len)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_ivar_wrap_tag(&mut self) -> Result<(), S::Error> {
         self.write_tag(Tag::Ivar)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_extended_tag(&mut self) -> Result<(), S::Error> {
         self.write_tag(Tag::Extended)
     }
 
+    /// # Errors
+    ///
+    /// Returns the sink's error if it rejects the bytes.
     #[inline]
     pub fn write_uclass_tag(&mut self) -> Result<(), S::Error> {
         self.write_tag(Tag::UClass)

@@ -28,6 +28,7 @@ fn io_sink_writes_what_the_vec_sink_does() {
 }
 
 #[test]
+#[allow(clippy::redundant_closure_for_method_calls)]
 fn scalar_primitives_write_their_bytes() {
     check(b"x", |w| w.write_byte(b'x'));
     check(&[1, 2], |w| w.write_bytes(&[1, 2]));
@@ -56,6 +57,7 @@ fn length_prefixed_records_write_their_bytes() {
 }
 
 #[test]
+#[allow(clippy::redundant_closure_for_method_calls)]
 fn links_and_headers_write_their_bytes() {
     check(&[b';', 7], |w| w.write_symbol_link(2));
     check(&[b'@', 6], |w| w.write_object_link(1));
@@ -71,4 +73,11 @@ fn links_and_headers_write_their_bytes() {
 fn bignums_pad_odd_magnitudes_to_whole_words() {
     check(&[b'l', b'+', 7, 1, 0, 2, 0], |w| w.write_bignum(false, &[1, 0, 2]));
     check(&[b'l', b'-', 6, 0x34, 0x12], |w| w.write_bignum(true, &[0x34, 0x12]));
+}
+
+#[test]
+#[should_panic(expected = "length above i32::MAX")]
+fn a_length_above_i32_max_panics_instead_of_wrapping() {
+    let mut buf = [0u8; 8];
+    let _ = Writer::new(SliceSink::new(&mut buf)).write_len(u32::MAX);
 }

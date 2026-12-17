@@ -1,7 +1,7 @@
 """Read, construct and edit Ruby Marshal 4.8 data."""
 
 from enum import IntEnum as _IntEnum, Enum as _Enum
-from typing import NamedTuple as _NamedTuple, Protocol as _Protocol
+from typing import NamedTuple as _NamedTuple
 
 from ._native import (
     __version__ as __version__,
@@ -42,6 +42,9 @@ from ._native import (
     MAX_NESTING as MAX_NESTING,
     MAX_EQ_DEPTH as MAX_EQ_DEPTH,
     NO_SYM as NO_SYM,
+    KIND_COUNT as KIND_COUNT,
+    TAG_BYTES as TAG_BYTES,
+    RUBY_VERSIONS as RUBY_VERSIONS,
     ENCODING_NAMES as ENCODING_NAMES,
 )
 
@@ -107,16 +110,6 @@ class Tag(_IntEnum):
     SYM_LINK = ord(';')
     IVAR = ord('I')
     LINK = ord('@')
-
-
-class Span(_NamedTuple):
-    offset: int
-    len: int
-
-
-class SymbolTable(_Protocol):
-    def push(self, span: Span) -> int: ...
-    def get(self, index: int) -> Span | None: ...
 
 
 class SymbolEncoding(_NamedTuple):

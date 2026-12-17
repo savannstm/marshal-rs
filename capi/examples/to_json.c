@@ -164,11 +164,16 @@ static yyjson_mut_val* base64_to_json(yyjson_mut_doc* doc, const uint8_t* data, 
     return value;
 }
 
+// An empty slice from the library may point nowhere, and yyjson hands the pointer to memcpy even for no bytes.
+static const char* text_of(const uint8_t* ptr, size_t len) {
+    return len ? (const char*)ptr : "";
+}
+
 // A name: a string if the bytes are valid UTF-8, else {"__base64": "..."} - never validated away or replaced.
 static yyjson_mut_val* name_to_json(yyjson_mut_doc* doc, const uint8_t* ptr, size_t len) {
     if (is_valid_utf8(ptr, len)) {
         charge(len);
-        return yyjson_mut_strncpy(doc, (const char*)ptr, len);
+        return yyjson_mut_strncpy(doc, text_of(ptr, len), len);
     }
     yyjson_mut_val* object = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_val(doc, object, "__base64", base64_to_json(doc, ptr, len));
@@ -184,7 +189,7 @@ static void add_name(yyjson_mut_doc* doc, yyjson_mut_val* object, const char* ke
 static void add_text_value(yyjson_mut_doc* doc, yyjson_mut_val* object, const uint8_t* ptr, size_t len) {
     if (is_valid_utf8(ptr, len)) {
         charge(len);
-        yyjson_mut_obj_add_strncpy(doc, object, "__value", (const char*)ptr, len);
+        yyjson_mut_obj_add_strncpy(doc, object, "__value", text_of(ptr, len), len);
     } else {
         yyjson_mut_obj_add_val(doc, object, "__value", base64_to_json(doc, ptr, len));
         yyjson_mut_obj_add_bool(doc, object, "__base64", true);
@@ -388,14 +393,14 @@ static yyjson_mut_val* to_json(yyjson_mut_doc* doc, const MrsArena* arena, MrsVa
         case MRS_KIND_BIGNUM: {
             uint8_t* ptr = NULL;
             size_t len = 0;
+            bool negative = false;
+            const uint8_t* magnitude = NULL;
+            size_t size = 0;
+            // The conversion is quadratic, so a long bignum costs more than its length: charge before doing it.
+            if (mrs_as_bignum_bytes(arena, value_id, &negative, &magnitude, &size)) {
+                charge(size * ((size / 64) + 1));
+            }
             if (mrs_as_bignum_decimal(arena, value_id, &ptr, &len)) {
-                bool negative = false;
-                const uint8_t* magnitude = NULL;
-                size_t size = 0;
-                // The conversion is quadratic, so a long bignum costs more than its length.
-                if (mrs_as_bignum_bytes(arena, value_id, &negative, &magnitude, &size)) {
-                    charge(size * ((size / 64) + 1));
-                }
                 yyjson_mut_obj_add_strncpy(doc, out, "__value", (const char*)ptr, len);
                 mrs_buffer_free(ptr, len);
             } else {

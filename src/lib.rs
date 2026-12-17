@@ -50,4 +50,6 @@ pub use encoding::{
 #[cfg(feature = "alloc")]
 pub use load::{load, load_as, load_many, load_many_as};
 #[cfg(feature = "alloc")]
+pub use reader::ResumableReader;
+#[cfg(feature = "alloc")]
 pub use value::ValueRef;

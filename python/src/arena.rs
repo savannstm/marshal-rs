@@ -8,30 +8,48 @@
 //! ```
 
 use crate::{
-    VERSIONS, Value, checked,
+    Value, checked,
     error::{EnvelopeError, convert, invalid, require},
     version_id,
 };
 use marshal_rs::{
-    Arena as Graph,
+    Arena as Graph, RubyVersion,
     ser::{BinaryMode, Envelope},
 };
 use pyo3::{
     exceptions::{PyIndexError, PyValueError},
     prelude::*,
-    types::{PyBytes, PyInt, PySequence},
+    types::{PyBytes, PyInt},
 };
 
 /// An owned Ruby Marshal graph. A fresh arena has a nil root.
 #[pyclass(module = "marshal_rs")]
-pub struct Arena(pub Graph<'static>);
+pub struct Arena(
+    pub Graph<'static>,
+    // Declared after the graph, so it drops after it: a loaded graph borrows its payloads from these bytes.
+    #[allow(dead_code)] Option<Py<PyBytes>>,
+);
+
+impl Arena {
+    pub const fn owned(graph: Graph<'static>) -> Self {
+        Self(graph, None)
+    }
+
+    /// A graph loaded from `input`, kept alive beside it instead of copying every payload out.
+    pub fn borrowing(graph: Graph<'_>, input: Py<PyBytes>) -> Self {
+        // SAFETY: the graph only borrows from `input`'s buffer, which belongs to an immutable `bytes` object that
+        // never moves; this struct holds a reference to the object and drops the graph before it.
+        let graph = unsafe { core::mem::transmute::<Graph<'_>, Graph<'static>>(graph) };
+        Self(graph, Some(input))
+    }
+}
 
 #[pymethods]
 impl Arena {
     #[new]
     #[pyo3(signature=(version=None))]
     fn new(version: Option<&str>) -> PyResult<Self> {
-        Ok(Self(
+        Ok(Self::owned(
             version
                 .map(version_id)
                 .transpose()?
@@ -41,8 +59,7 @@ impl Arena {
 
     #[getter]
     fn version(&self) -> Option<&'static str> {
-        let version = self.0.version()?;
-        VERSIONS.iter().find(|(_, v)| *v == version).map(|&(text, _)| text)
+        self.0.version().map(RubyVersion::name)
     }
 
     #[getter]
@@ -52,13 +69,14 @@ impl Arena {
 
     #[setter]
     fn set_root(slf: &Bound<'_, Self>, value: &Value) -> PyResult<()> {
-        require(slf.try_borrow_mut()?.0.set_root(value.in_arena(slf)?))
+        require("set_root", slf.try_borrow_mut()?.0.set_root(value.in_arena(slf)?))
     }
 
     fn __len__(&self) -> usize {
         self.0.len()
     }
 
+    #[allow(clippy::unused_self)]
     const fn __bool__(&self) -> bool {
         true
     }
@@ -92,40 +110,22 @@ impl Arena {
     }
 
     fn symbol_bytes(&self, index: u32) -> PyResult<&[u8]> {
-        if index as usize >= self.0.symbol_count() {
-            return Err(PyIndexError::new_err("invalid symbol index"));
-        }
-        Ok(self.0.symbol_bytes(index))
+        Ok(self.0.symbol_bytes(self.symbol_index(index)?))
     }
     fn symbol_str(&self, index: u32) -> PyResult<Option<&str>> {
-        if index as usize >= self.0.symbol_count() {
-            return Err(PyIndexError::new_err("invalid symbol index"));
-        }
-        Ok(self.0.symbol_str(index))
+        Ok(self.0.symbol_str(self.symbol_index(index)?))
     }
     fn symbol_encoding(&self, index: u32) -> PyResult<u8> {
-        if index as usize >= self.0.symbol_count() {
-            return Err(PyIndexError::new_err("invalid symbol index"));
-        }
-        Ok(self.0.symbol_encoding(index))
+        Ok(self.0.symbol_encoding(self.symbol_index(index)?))
     }
     fn symbol_custom_encoding(&self, index: u32) -> PyResult<Option<&[u8]>> {
-        if index as usize >= self.0.symbol_count() {
-            return Err(PyIndexError::new_err("invalid symbol index"));
-        }
-        Ok(self.0.symbol_custom_encoding(index))
+        Ok(self.0.symbol_custom_encoding(self.symbol_index(index)?))
     }
     fn symbol_effective_encoding(&self, index: u32) -> PyResult<u8> {
-        if index as usize >= self.0.symbol_count() {
-            return Err(PyIndexError::new_err("invalid symbol index"));
-        }
-        Ok(self.0.symbol_effective_encoding(index))
+        Ok(self.0.symbol_effective_encoding(self.symbol_index(index)?))
     }
     fn symbol_unusual_tag(&self, index: u32) -> PyResult<Option<&[u8]>> {
-        if index as usize >= self.0.symbol_count() {
-            return Err(PyIndexError::new_err("invalid symbol index"));
-        }
-        Ok(self.0.symbol_unusual_tag(index))
+        Ok(self.0.symbol_unusual_tag(self.symbol_index(index)?))
     }
     fn blob(&self, index: u32) -> PyResult<&[u8]> {
         if index as usize >= self.0.blob_count() {
@@ -160,7 +160,7 @@ impl Arena {
     #[staticmethod]
     fn from_envelope(document: &Bound<'_, PyAny>) -> PyResult<Self> {
         pythonize::depythonize(document)
-            .map(Self)
+            .map(Self::owned)
             .map_err(|e| EnvelopeError::new_err(e.to_string()))
     }
 
@@ -225,7 +225,7 @@ impl Arena {
             .try_borrow_mut()?
             .0
             .push_str_with_encoding(checked(data)?.to_vec(), encoding_id)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_str_with_encoding"))?;
         Ok(Value::new(slf, id))
     }
 
@@ -247,7 +247,7 @@ impl Arena {
             .try_borrow_mut()?
             .0
             .push_symbol_with_encoding(checked(data)?.to_vec(), encoding_id)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_symbol_with_encoding"))?;
         Ok(Value::new(slf, id))
     }
 
@@ -255,7 +255,8 @@ impl Arena {
         let id = slf
             .try_borrow_mut()?
             .0
-            .push_symbol_with_encoding_name(checked(data)?.to_vec(), checked(encoding_name)?);
+            .push_symbol_with_encoding_name(checked(data)?.to_vec(), checked(encoding_name)?)
+            .ok_or_else(|| invalid("push_symbol_with_encoding_name"))?;
         Ok(Value::new(slf, id))
     }
 
@@ -283,7 +284,7 @@ impl Arena {
             .try_borrow_mut()?
             .0
             .push_class(checked(path)?.to_vec())
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_class"))?;
         Ok(Value::new(slf, id))
     }
     #[pyo3(signature=(path,old=false))]
@@ -292,7 +293,7 @@ impl Arena {
             .try_borrow_mut()?
             .0
             .push_module(checked(path)?.to_vec(), old)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_module"))?;
         Ok(Value::new(slf, id))
     }
 
@@ -301,7 +302,7 @@ impl Arena {
             .try_borrow_mut()?
             .0
             .push_user_marshal(checked(class_)?.to_vec(), body.in_arena(slf)?)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_user_marshal"))?;
         Ok(Value::new(slf, id))
     }
 
@@ -310,24 +311,28 @@ impl Arena {
             .try_borrow_mut()?
             .0
             .push_data(checked(class_)?.to_vec(), body.in_arena(slf)?)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_data"))?;
         Ok(Value::new(slf, id))
     }
 
-    fn push_array(slf: &Bound<'_, Self>, elements: &Bound<'_, PySequence>) -> PyResult<Value> {
-        let cap = crate::checked_len(elements.len()?)?.min(1024);
+    fn push_array(slf: &Bound<'_, Self>, elements: &Bound<'_, PyAny>) -> PyResult<Value> {
+        let cap = elements.len().unwrap_or(0).min(1024);
         let mut ids = Vec::with_capacity(cap);
         for item in elements.try_iter()? {
             ids.push(item?.cast::<Value>()?.get().in_arena(slf)?);
         }
         crate::checked_len(ids.len())?;
-        let id = slf.try_borrow_mut()?.0.push_array(&ids).ok_or_else(invalid)?;
+        let id = slf
+            .try_borrow_mut()?
+            .0
+            .push_array(&ids)
+            .ok_or_else(|| invalid("push_array"))?;
         Ok(Value::new(slf, id))
     }
 
     #[pyo3(signature=(pairs,default=None))]
-    fn push_hash(slf: &Bound<'_, Self>, pairs: &Bound<'_, PySequence>, default: Option<&Value>) -> PyResult<Value> {
-        let cap = crate::checked_len(pairs.len()?)?.min(1024);
+    fn push_hash(slf: &Bound<'_, Self>, pairs: &Bound<'_, PyAny>, default: Option<&Value>) -> PyResult<Value> {
+        let cap = pairs.len().unwrap_or(0).min(1024);
         let mut ids = Vec::with_capacity(cap);
         for pair in pairs.try_iter()? {
             let (key, value) = pair?.extract::<(Bound<'_, Value>, Bound<'_, Value>)>()?;
@@ -335,32 +340,45 @@ impl Arena {
         }
         crate::checked_len(ids.len())?;
         let default = default.map(|v| v.in_arena(slf)).transpose()?;
-        let id = slf.try_borrow_mut()?.0.push_hash(&ids, default).ok_or_else(invalid)?;
+        let id = slf
+            .try_borrow_mut()?
+            .0
+            .push_hash(&ids, default)
+            .ok_or_else(|| invalid("push_hash"))?;
         Ok(Value::new(slf, id))
     }
 
-    fn push_object(slf: &Bound<'_, Self>, class_: &[u8], members: &Bound<'_, PySequence>) -> PyResult<Value> {
+    fn push_object(slf: &Bound<'_, Self>, class_: &[u8], members: &Bound<'_, PyAny>) -> PyResult<Value> {
         let members = member_ids(slf, members)?;
         let id = slf
             .try_borrow_mut()?
             .0
             .push_object(checked(class_)?.to_vec(), &members)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_object"))?;
         Ok(Value::new(slf, id))
     }
-    fn push_struct(slf: &Bound<'_, Self>, class_: &[u8], members: &Bound<'_, PySequence>) -> PyResult<Value> {
+    fn push_struct(slf: &Bound<'_, Self>, class_: &[u8], members: &Bound<'_, PyAny>) -> PyResult<Value> {
         let members = member_ids(slf, members)?;
         let id = slf
             .try_borrow_mut()?
             .0
             .push_struct(checked(class_)?.to_vec(), &members)
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("push_struct"))?;
         Ok(Value::new(slf, id))
     }
 }
 
-fn member_ids(slf: &Bound<'_, Arena>, members: &Bound<'_, PySequence>) -> PyResult<Vec<(Vec<u8>, u32)>> {
-    let cap = crate::checked_len(members.len()?)?.min(1024);
+impl Arena {
+    fn symbol_index(&self, index: u32) -> PyResult<u32> {
+        if index as usize >= self.0.symbol_count() {
+            return Err(PyIndexError::new_err("invalid symbol index"));
+        }
+        Ok(index)
+    }
+}
+
+fn member_ids(slf: &Bound<'_, Arena>, members: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<u8>, u32)>> {
+    let cap = members.len().unwrap_or(0).min(1024);
     let mut ids = Vec::with_capacity(cap);
     for pair in members.try_iter()? {
         let (name, value) = pair?.extract::<(Bound<'_, PyBytes>, Bound<'_, Value>)>()?;

@@ -81,9 +81,10 @@ fn ldexp(value: f64, exponent: i32) -> f64 {
     }
 }
 
-/// The text Ruby writes for `value`, without a mantissa tail: 17 significant digits (`%.17g`) when `seventeen` (Ruby
-/// 1.9.2 and earlier), else the fewest digits that read back to `value`.
-pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
+/// Appends the text Ruby writes for `value`, without a mantissa tail, to `out`: 17 significant digits (`%.17g`) when
+/// `seventeen` (Ruby 1.9.2 and earlier), else the fewest digits that read back to `value`. A caller writing many floats
+/// reuses one buffer.
+pub fn text_into(value: f64, seventeen: bool, out: &mut Vec<u8>) {
     let special: Option<&[u8]> = if value.is_nan() {
         Some(b"nan")
     } else if value.is_infinite() {
@@ -94,7 +95,8 @@ pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
         None
     };
     if let Some(text) = special {
-        return text.to_vec();
+        out.extend_from_slice(text);
+        return;
     }
 
     let mut buf = Scratch::new();
@@ -128,7 +130,9 @@ pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
     if !seventeen {
         // `f64::abs` needs `std`; clearing the sign bit works in `core`.
         let abs = f64::from_bits(value.to_bits() & (u64::MAX >> 1));
-        ties_to_even(abs, exponent, &mut digits[..count]);
+        if may_tie(abs) {
+            ties_to_even(abs, exponent, &mut digits[..count]);
+        }
     }
     let digits = &digits[..count];
 
@@ -142,7 +146,7 @@ pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
     };
 
     // The longest text is a 17-digit one with a sign, a point, an exponent and a tail.
-    let mut text = Vec::with_capacity(32);
+    let text = out;
     if value < 0.0 {
         text.push(b'-');
     }
@@ -171,8 +175,6 @@ pub fn text(value: f64, seventeen: bool) -> Vec<u8> {
         text.extend_from_slice(digits);
         text.resize(text.len() + (point - count_i) as usize, b'0');
     }
-
-    text
 }
 
 /// The mantissa tail Ruby 1.9.2 and earlier append after 17-digit text (`save_mantissa`): the low 16 bits of the
@@ -201,6 +203,20 @@ fn mantissa_digits(text: &[u8], out: &mut [u8]) -> usize {
         }
     }
     len
+}
+
+/// Whether `value` (finite, positive) can sit exactly halfway between two shortest texts, which means being exactly
+/// `D * 10^p` for an integer `D` of at most 18 digits (the shortest text has at most 17).
+///
+/// - With `p >= 0` the odd part of `value` is at most `2^53` and divisible by `5^p`, so `p <= 22` and `value < 1e40`.
+/// - Otherwise `value = m / 2^k` with `m` odd, and `D * 10^p = m / 2^k` has `5^k` dividing `D`'s digits: `m * 5^k` has
+///   at least 19 digits from `k = 27` on (`5^27` has 19), so `k` is at most 26 and only a multiple of 2^-26 qualifies.
+///
+/// Anything else skips two formatting passes, one of them 800 digits long.
+const fn may_tie(value: f64) -> bool {
+    let (mantissa, frexp) = decompose(value);
+    // `value = mantissa * 2^(frexp - 53)`, so its lowest set bit is at 2^(frexp - 53 + trailing zeros).
+    value < 1e40 && frexp - 53 + mantissa.trailing_zeros() as i32 >= -26
 }
 
 /// Of two shortest texts exactly as close to `value`, Ruby takes the one ending in an even digit; Rust's formatter
@@ -310,6 +326,7 @@ fn leading_number(text: &[u8], version: RubyVersion) -> (f64, usize) {
 /// The magnitude Ruby's `strtod` reads from a hexadecimal number whose digits start at `at` (after `0x`), and where it
 /// ends; `None` where it reads nothing at all. A port of Ruby's code, which accumulates the digits in a double: 1.9.2's,
 /// then the one of 1.9.3 to 3.3 (a point needs a digit after it, and a fraction needs an exponent), then 3.4's.
+#[allow(clippy::suboptimal_flops)]
 fn hex_number(text: &[u8], mut at: usize, version: RubyVersion) -> Option<(f64, usize)> {
     let digit = |at: usize| text.get(at).and_then(|&b| char::from(b).to_digit(16)).map(f64::from);
 
@@ -447,6 +464,7 @@ fn scale(value: f64, exponent: i64) -> f64 {
 }
 
 /// `value` with the mantissa bits of `tail` in place of its low ones.
+#[allow(clippy::cast_precision_loss)]
 fn with_tail(value: f64, tail: &[u8], version: RubyVersion) -> f64 {
     if !value.is_finite() {
         // Ruby 1.9 does arithmetic on an infinity here, and the NaN it gets is x86's default one, with the sign bit

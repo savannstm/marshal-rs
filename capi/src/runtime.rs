@@ -53,6 +53,24 @@ unsafe impl GlobalAlloc for HostAllocator {
         core::ptr::null_mut()
     }
 
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: Without registration all blocks come from System, which can often grow them in place.
+        #[cfg(feature = "std")]
+        if unsafe { CALLBACKS.0 }.is_none() {
+            return unsafe { System.realloc(block, layout, new_size) };
+        }
+        // SAFETY: The caller guarantees `new_size` is non-zero and valid for this alignment.
+        let grown = unsafe { self.alloc(Layout::from_size_align_unchecked(new_size, layout.align())) };
+        if !grown.is_null() {
+            // SAFETY: Both blocks are live, distinct and at least this long; `block` is freed once.
+            unsafe {
+                core::ptr::copy_nonoverlapping(block, grown, layout.size().min(new_size));
+                self.dealloc(block, layout);
+            }
+        }
+        grown
+    }
+
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         // SAFETY: The callback pair cannot change while allocations are live.
         let free = unsafe { CALLBACKS.1 };

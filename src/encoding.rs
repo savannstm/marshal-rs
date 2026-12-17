@@ -288,6 +288,8 @@ enum Layout {
     EucKr,
     EucTw,
     Big5,
+    /// What Ruby 1.9 takes for the Big5 extensions: lead bytes from 0x87, not 0xA1.
+    Big5Extended,
     Gbk,
     Cp949,
     Gb18030,
@@ -369,6 +371,10 @@ pub(crate) fn is_valid_in(bytes: &[u8], name: &[u8]) -> bool {
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(name))
         .map_or(Layout::Any, |&(_, layout)| layout);
+    is_laid_out(bytes, layout)
+}
+
+fn is_laid_out(bytes: &[u8], layout: Layout) -> bool {
     match layout {
         Layout::Any => true,
         Layout::Ascii => bytes.is_ascii(),
@@ -397,6 +403,13 @@ pub(crate) fn takes_symbol(version: crate::wire::RubyVersion, bytes: &[u8], name
                 Layout::Ascii | Layout::Utf16Be | Layout::Utf16Le | Layout::Utf32Be | Layout::Utf32Le
             ) && known.eq_ignore_ascii_case(name)
         });
+    let extended = version.is_1_9()
+        && [b"Big5-HKSCS".as_slice(), b"Big5-UAO", b"CP951"]
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name));
+    if extended {
+        return is_laid_out(bytes, Layout::Big5Extended);
+    }
     unchecked || is_valid_in(bytes, name)
 }
 
@@ -464,6 +477,11 @@ fn char_len(layout: Layout, bytes: &[u8]) -> Option<usize> {
         Layout::Big5 => match bytes {
             [0x00..=0x7F, ..] => 1,
             [0xA1..=0xFE, 0x40..=0x7E | 0xA1..=0xFE, ..] => 2,
+            _ => return None,
+        },
+        Layout::Big5Extended => match bytes {
+            [0x00..=0x7F, ..] => 1,
+            [0x87..=0xFE, 0x40..=0x7E | 0xA1..=0xFE, ..] => 2,
             _ => return None,
         },
         Layout::Gbk => match bytes {

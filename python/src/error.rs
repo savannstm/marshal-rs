@@ -21,39 +21,15 @@ pub fn read(py: Python<'_>, error: Read) -> PyErr {
     let err = ReadError::new_err(error.to_string());
     let attrs = err.value(py);
     let (mut byte, mut index, mut value, mut reason) = (None, None, None, None);
-    let (code, offset) = match error {
-        Read::UnexpectedEof { offset } => ("unexpected_eof", Some(offset)),
-        Read::InvalidHeader => ("invalid_header", None),
-        Read::InvalidTag { byte: b, offset } => {
-            byte = Some(b);
-            ("invalid_tag", Some(offset))
-        }
-        Read::SymbolTableFull => ("symbol_table_full", None),
-        Read::UnknownSymbolLink { idx } | Read::UnknownObjectLink { idx } => {
-            index = Some(idx);
-            (
-                if matches!(error, Read::UnknownSymbolLink { .. }) {
-                    "unknown_symbol_link"
-                } else {
-                    "unknown_object_link"
-                },
-                None,
-            )
-        }
-        Read::LengthOverflow => ("length_overflow", None),
-        Read::NegativeLength { value: v, offset } => {
-            value = Some(v);
-            ("negative_length", Some(offset))
-        }
-        Read::TrailingData { offset } => ("trailing_data", Some(offset)),
-        Read::EmptyName { offset } => ("empty_name", Some(offset)),
-        Read::Unsupported(r) => {
-            reason = Some(r);
-            ("unsupported", None)
-        }
-    };
-    let _ = attrs.setattr("code", code);
-    let _ = attrs.setattr("offset", offset);
+    match error {
+        Read::InvalidTag { byte: b, .. } => byte = Some(b),
+        Read::UnknownSymbolLink { idx } | Read::UnknownObjectLink { idx } => index = Some(idx),
+        Read::NegativeLength { value: v, .. } => value = Some(v),
+        Read::Unsupported(r) => reason = Some(r),
+        _ => {}
+    }
+    let _ = attrs.setattr("code", error.code());
+    let _ = attrs.setattr("offset", error.offset());
     let _ = attrs.setattr("byte", byte);
     let _ = attrs.setattr("index", index);
     let _ = attrs.setattr("value", value);
@@ -68,10 +44,10 @@ pub fn convert(py: Python<'_>, error: Convert) -> PyErr {
     err
 }
 
-pub fn invalid() -> PyErr {
-    PyValueError::new_err("invalid operation for this value, index, encoding or Ruby version")
+pub fn invalid(op: &str) -> PyErr {
+    PyValueError::new_err(format!("{op}: invalid for this value, index, encoding or Ruby version"))
 }
 
-pub fn require(ok: bool) -> PyResult<()> {
-    if ok { Ok(()) } else { Err(invalid()) }
+pub fn require(op: &str, ok: bool) -> PyResult<()> {
+    if ok { Ok(()) } else { Err(invalid(op)) }
 }

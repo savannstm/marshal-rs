@@ -8,10 +8,10 @@
 //! ```
 
 use super::{MrsError, bytes_arg};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use core::{ptr, slice};
 use marshal_rs::{
-    Reader, ReaderState, Span, Token,
+    Reader, ResumableReader, Token,
     writer::{SliceSink, WriteError, Writer},
 };
 
@@ -162,36 +162,15 @@ impl From<Token<'_>> for MrsToken {
 pub struct MrsReader {
     buf: *const u8,
     len: usize,
-    symbols: Vec<Span>,
-    state: ReaderState,
-    error: MrsError,
+    inner: ResumableReader,
 }
 
 impl MrsReader {
     /// Runs one read from where the last one ended. A failed reader stays failed.
     fn read<T>(&mut self, read: impl FnOnce(&mut Reader<'_, '_>) -> Result<T, marshal_rs::ReadError>) -> Option<T> {
-        if self.error != MrsError::Ok {
-            return None;
-        }
         // SAFETY: `mrs_reader_new` validated `(buf, len)` and the caller keeps it alive and unchanged.
-        let Some(buf) = (unsafe { bytes_arg(self.buf, self.len) }) else {
-            self.error = MrsError::LengthOverflow;
-            return None;
-        };
-        let result = Reader::resume(buf, &mut self.symbols, &self.state).and_then(|mut reader| {
-            let value = read(&mut reader)?;
-            Ok((value, reader.checkpoint()))
-        });
-        match result {
-            Ok((value, state)) => {
-                self.state = state;
-                Some(value)
-            }
-            Err(error) => {
-                self.error = error.into();
-                None
-            }
-        }
+        let buf = unsafe { bytes_arg(self.buf, self.len) }?;
+        self.inner.step(buf, read).ok()
     }
 }
 
@@ -203,26 +182,13 @@ impl MrsReader {
 /// `buf` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_reader_new(buf: *const u8, len: usize, out_error: *mut MrsError) -> *mut MrsReader {
-    let mut symbols = Vec::<Span>::new();
-    // SAFETY: caller contract; `load_bytes_arg` rejects `NULL` with `len > 0` and `len > i32::MAX`.
-    let started = unsafe { crate::load_bytes_arg(buf, len) }
-        .and_then(|bytes| Reader::new(bytes, &mut symbols).map(|reader| reader.checkpoint()));
+    // SAFETY: caller contract; `load_bytes_arg` rejects `NULL` with `len > 0` and `len > MAX_LEN`.
+    let started = unsafe { crate::load_bytes_arg(buf, len) }.and_then(|bytes| ResumableReader::new(bytes, None));
     let (reader, error) = match started {
-        Ok(state) => (
-            Box::into_raw(Box::new(MrsReader {
-                buf,
-                len,
-                symbols,
-                state,
-                error: MrsError::Ok,
-            })),
-            MrsError::Ok,
-        ),
+        Ok(inner) => (Box::into_raw(Box::new(MrsReader { buf, len, inner })), MrsError::Ok),
         Err(error) => (ptr::null_mut(), error.into()),
     };
-    if !out_error.is_null() {
-        unsafe { *out_error = error };
-    }
+    unsafe { crate::put(out_error, error) };
     reader
 }
 
@@ -261,6 +227,7 @@ pub unsafe extern "C" fn mrs_reader_next(reader: *mut MrsReader, out: *mut MrsTo
 ///
 /// `reader` must be `NULL` or live, and `out` `NULL` or writable.
 #[unsafe(no_mangle)]
+#[allow(clippy::redundant_closure_for_method_calls)]
 pub unsafe extern "C" fn mrs_reader_next_ivar_count(reader: *mut MrsReader, out: *mut u32) -> bool {
     let (Some(reader), false) = (unsafe { reader.as_mut() }, out.is_null()) else {
         return false;
@@ -278,7 +245,9 @@ pub unsafe extern "C" fn mrs_reader_next_ivar_count(reader: *mut MrsReader, out:
 /// `reader` must be `NULL` or live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_reader_error(reader: *const MrsReader) -> MrsError {
-    unsafe { reader.as_ref() }.map_or(MrsError::Ok, |reader| reader.error)
+    unsafe { reader.as_ref() }
+        .and_then(|reader| reader.inner.failed())
+        .map_or(MrsError::Ok, MrsError::from)
 }
 
 /// Writes tokens into your buffer. Start it with `len` at `0`; the output is `data[0..len]`.
@@ -321,6 +290,7 @@ unsafe fn emit(
 /// `writer` must be `NULL` or live with `capacity` writable bytes at `data`, and every byte
 /// pointer argument must be readable for its length.
 #[unsafe(no_mangle)]
+#[allow(clippy::redundant_closure_for_method_calls)]
 pub unsafe extern "C" fn mrs_write_header(writer: *mut MrsWriter) -> bool {
     unsafe { emit(writer, |out| out.write_header()) }
 }
@@ -344,7 +314,7 @@ pub unsafe extern "C" fn mrs_write_byte(writer: *mut MrsWriter, byte: u8) -> boo
 /// pointer argument must be readable for its length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_write_len(writer: *mut MrsWriter, len: u32) -> bool {
-    if len > i32::MAX as u32 {
+    if !marshal_rs::wire::fits_len(len as usize) {
         return false;
     }
     unsafe { emit(writer, |out| out.write_len(len)) }
@@ -357,6 +327,7 @@ pub unsafe extern "C" fn mrs_write_len(writer: *mut MrsWriter, len: u32) -> bool
 /// `writer` must be `NULL` or live with `capacity` writable bytes at `data`, and every byte
 /// pointer argument must be readable for its length.
 #[unsafe(no_mangle)]
+#[allow(clippy::redundant_closure_for_method_calls)]
 pub unsafe extern "C" fn mrs_write_nil(writer: *mut MrsWriter) -> bool {
     unsafe { emit(writer, |out| out.write_nil()) }
 }
@@ -466,7 +437,7 @@ pub unsafe extern "C" fn mrs_write_symbol(writer: *mut MrsWriter, name: *const u
 /// pointer argument must be readable for its length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_write_symbol_link(writer: *mut MrsWriter, index: u32) -> bool {
-    if index > i32::MAX as u32 {
+    if !marshal_rs::wire::fits_len(index as usize) {
         return false;
     }
     unsafe { emit(writer, |out| out.write_symbol_link(index)) }
@@ -480,7 +451,7 @@ pub unsafe extern "C" fn mrs_write_symbol_link(writer: *mut MrsWriter, index: u3
 /// pointer argument must be readable for its length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_write_object_link(writer: *mut MrsWriter, index: u32) -> bool {
-    if index > i32::MAX as u32 {
+    if !marshal_rs::wire::fits_len(index as usize) {
         return false;
     }
     unsafe { emit(writer, |out| out.write_object_link(index)) }
@@ -494,7 +465,7 @@ pub unsafe extern "C" fn mrs_write_object_link(writer: *mut MrsWriter, index: u3
 /// pointer argument must be readable for its length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_write_array_header(writer: *mut MrsWriter, len: u32) -> bool {
-    if len > i32::MAX as u32 {
+    if !marshal_rs::wire::fits_len(len as usize) {
         return false;
     }
     unsafe { emit(writer, |out| out.write_array_header(len)) }
@@ -508,8 +479,69 @@ pub unsafe extern "C" fn mrs_write_array_header(writer: *mut MrsWriter, len: u32
 /// pointer argument must be readable for its length.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_write_hash_header(writer: *mut MrsWriter, len: u32, has_default: bool) -> bool {
-    if len > i32::MAX as u32 {
+    if !marshal_rs::wire::fits_len(len as usize) {
         return false;
     }
     unsafe { emit(writer, |out| out.write_hash_header(len, has_default)) }
+}
+
+/// A class reference (`c`) with its path.
+///
+/// # Safety
+///
+/// `writer` must be `NULL` or live with `capacity` writable bytes at `data`, and every byte
+/// pointer argument must be readable for its length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mrs_write_class(writer: *mut MrsWriter, path: *const u8, len: usize) -> bool {
+    let Some(bytes) = (unsafe { bytes_arg(path, len) }) else {
+        return false;
+    };
+    unsafe { emit(writer, |out| out.write_class_name(bytes)) }
+}
+
+/// A module reference with its path; `old` writes the legacy tag.
+///
+/// # Safety
+///
+/// `writer` must be `NULL` or live with `capacity` writable bytes at `data`, and every byte
+/// pointer argument must be readable for its length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mrs_write_module(writer: *mut MrsWriter, path: *const u8, len: usize, old: bool) -> bool {
+    let Some(bytes) = (unsafe { bytes_arg(path, len) }) else {
+        return false;
+    };
+    unsafe { emit(writer, |out| out.write_module_name(bytes, old)) }
+}
+
+/// The `I` tag that wraps a value followed by its instance variables.
+///
+/// # Safety
+///
+/// `writer` must be `NULL` or live with `capacity` writable bytes at `data`.
+#[unsafe(no_mangle)]
+#[allow(clippy::redundant_closure_for_method_calls)]
+pub unsafe extern "C" fn mrs_write_ivar_wrap_tag(writer: *mut MrsWriter) -> bool {
+    unsafe { emit(writer, |out| out.write_ivar_wrap_tag()) }
+}
+
+/// The `e` tag that precedes an `extend`ed module's name.
+///
+/// # Safety
+///
+/// `writer` must be `NULL` or live with `capacity` writable bytes at `data`.
+#[unsafe(no_mangle)]
+#[allow(clippy::redundant_closure_for_method_calls)]
+pub unsafe extern "C" fn mrs_write_extended_tag(writer: *mut MrsWriter) -> bool {
+    unsafe { emit(writer, |out| out.write_extended_tag()) }
+}
+
+/// The `C` tag that precedes a built-in subclass's name.
+///
+/// # Safety
+///
+/// `writer` must be `NULL` or live with `capacity` writable bytes at `data`.
+#[unsafe(no_mangle)]
+#[allow(clippy::redundant_closure_for_method_calls)]
+pub unsafe extern "C" fn mrs_write_uclass_tag(writer: *mut MrsWriter) -> bool {
+    unsafe { emit(writer, |out| out.write_uclass_tag()) }
 }

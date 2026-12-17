@@ -5,8 +5,7 @@
 #   bash fuzz/fuzz.sh <target> [seconds]   without seconds, runs until Ctrl-C
 #
 # Targets are the bins in fuzz/Cargo.toml. Any file is a valid seed: to keep a crash as a regression
-# test, copy it into fuzz/seeds/. The corpus maintains itself (fuzz/corpus.tar.gz, if there is one,
-# is a head start for an empty corpus). Dictionaries are in fuzz/dict/. Everything generated goes to $FUZZ_WORK
+# test, copy it into fuzz/seeds/. The corpus maintains itself. Dictionaries are in fuzz/dict/. Everything generated goes to $FUZZ_WORK
 # (default ~/.cache/fuzz/<repo>).
 #
 # Reported: crashes, hangs (over 5 s), memory errors, leaks, and runaway allocations (MEMORY_MB, default 2048).
@@ -68,8 +67,14 @@ case $target in
     de) dict=(-x "$fuzz/dict/envelope.dict") ;;
 esac
 
+case $target in
+    de) seed_filter=( \( -name '*.json' -o -name '*.cbor' \) ) ;;
+    builder) seed_filter=( -false ) ;;
+    *) seed_filter=( -name '*.bin' ) ;;
+esac
+
 # Inputs stay within 4 KiB, which keeps fuzzing fast. If a seed is larger, one instance may grow them to its size.
-max_len=$(find "$fuzz/seeds" -type f ! -name '.*' -printf '%s\n' 2> /dev/null | sort -n | tail -n 1)
+max_len=$(find "$fuzz/seeds" -type f ! -name '.*' "${seed_filter[@]}" -printf '%s\n' 2> /dev/null | sort -n | tail -n 1)
 max_len=$((${max_len:-0} < 4096 ? 4096 : max_len > 1048576 ? 1048576 : max_len))
 
 # C code in dependencies gets the same instrumentation as the Rust code.
@@ -80,12 +85,12 @@ build() {
 }
 # Core's UB checks branch on heap addresses (copy_nonoverlapping's overlap test), which drift between persistent runs
 # and make coverage unstable. The ASan build keeps them, and its replay below runs every corpus input through them.
-RUSTFLAGS=-Zub-checks=no build fast
+RUSTFLAGS="${RUSTFLAGS:-} -Zub-checks=no" build fast
 fast=$work/fast/$triple/release/$target
 if ((smoke)); then
     asan=$fast
 else
-    AFL_USE_ASAN=1 RUSTFLAGS=-Zsanitizer=address ASAN_OPTIONS=detect_leaks=0 build asan
+    AFL_USE_ASAN=1 RUSTFLAGS="${RUSTFLAGS:-} -Zsanitizer=address" ASAN_OPTIONS=detect_leaks=0 build asan
     asan=$work/asan/$triple/release/$target
 fi
 
@@ -123,17 +128,6 @@ if ((!smoke)); then
     [[ -z $fixed ]] || xargs -d '\n' rm -f <<< "$fixed"
 fi
 check "$known" "earlier finding"
-case $target in
-    de) seed_filter=( \( -name '*.json' -o -name '*.cbor' \) ) ;;
-    builder) seed_filter=( -false ) ;;
-    *) seed_filter=( -name '*.bin' ) ;;
-esac
-if [[ $target != builder && -z $(ls -A "$corpus") && -f $fuzz/corpus.tar.gz ]]; then
-    tmp_corpus=$(mktemp -d)
-    tar -xzf "$fuzz/corpus.tar.gz" -C "$tmp_corpus"
-    find "$tmp_corpus" -type f ! -name '.*' "${seed_filter[@]}" -exec cp -f -t "$corpus" {} + 2> /dev/null || true
-    rm -rf "$tmp_corpus"
-fi
 find "$fuzz/seeds" -type f ! -name '.*' "${seed_filter[@]}" -exec cp -f -t "$corpus" {} + 2> /dev/null || true
 [[ -n $(ls -A "$corpus") ]] || echo seed > "$corpus/seed"
 

@@ -30,7 +30,7 @@ fn symbol_str_is_none_for_bytes_that_are_not_utf8() {
 #[test]
 fn a_symbol_with_an_unknown_encoding_keeps_its_name() {
     let mut arena = Arena::builder();
-    let symbol = arena.push_symbol_with_encoding_name(b"sym".to_vec(), b"Bogus");
+    let symbol = arena.push_symbol_with_encoding_name(b"sym".to_vec(), b"Bogus").unwrap();
     let value = ValueRef::new(&arena, symbol);
     assert_eq!(value.symbol_tag(), Some(ENCODING_CUSTOM));
     assert_eq!(value.encoding_name(), Some(&b"Bogus"[..]));
@@ -155,7 +155,7 @@ fn into_owned_keeps_custom_encoding_symbols_and_interns_new_ones() {
     let loaded = load(stream).unwrap();
     let mut owned = loaded.into_owned();
     let c = owned.push_symbol(b"c".to_vec());
-    let a_again = owned.push_symbol_with_encoding_name(b"a".to_vec(), b"Bogus");
+    let a_again = owned.push_symbol_with_encoding_name(b"a".to_vec(), b"Bogus").unwrap();
     let root = ValueRef::root(&owned);
     let a = root.at(0).unwrap();
     let b = root.at(1).unwrap();

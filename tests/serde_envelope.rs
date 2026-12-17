@@ -211,7 +211,9 @@ fn a_name_may_be_an_array_of_bytes() {
 fn symbol_encodings_user_classes_and_user_defined_values_survive_json() {
     let mut arena = Arena::builder();
     let default = arena.push_symbol(b"plain".to_vec());
-    let tagged = arena.push_symbol_with_encoding_name(b"sjis".to_vec(), b"Shift_JIS");
+    let tagged = arena
+        .push_symbol_with_encoding_name(b"sjis".to_vec(), b"Shift_JIS")
+        .unwrap();
     let array = arena.push_array(&[]).unwrap();
     assert!(arena.set_user_class(array, b"MyArray".to_vec()));
     let hash = arena.push_hash(&[], None).unwrap();
@@ -271,16 +273,29 @@ fn envelope_ivars_refuse_encoding_tags_on_textual_values() {
 }
 
 #[test]
-fn oversized_bignum_is_rejected_on_serialize() {
-    let mut arena = Arena::builder();
-    let big = arena.push_bignum(false, vec![1; 4097]);
-    arena.set_root(big);
-    assert!(
-        serde_json::to_string(&arena)
-            .unwrap_err()
-            .to_string()
-            .contains("bignum too large")
-    );
+fn oversized_bignum_round_trips_as_sign_and_bytes() {
+    for negative in [false, true] {
+        let mut arena = Arena::builder();
+        let big = arena.push_bignum(negative, vec![1; 4097]);
+        arena.set_root(big);
+
+        let json = serde_json::to_string(&arena).unwrap();
+        assert!(json.contains(r#""__base64":true"#), "{json}");
+        let back = serde_json::from_str::<Arena<'static>>(&json).unwrap();
+        assert_eq!(
+            ValueRef::new(&back, back.root()).as_bignum_bytes(),
+            Some((negative, &[1u8; 4097][..]))
+        );
+    }
+}
+
+#[test]
+fn malformed_bignum_bytes_are_rejected() {
+    // Base64 of "" and of "*": no sign byte, and a sign byte that is neither `+` nor `-`.
+    for text in ["", "Kg=="] {
+        let json = format!(r#"{{"__type":"bignum","__value":"{text}","__base64":true}}"#);
+        assert!(serde_json::from_str::<Arena<'static>>(&json).is_err(), "{json}");
+    }
 }
 
 #[test]
@@ -378,4 +393,19 @@ fn linked_float_mantissa_tail_counts_against_serialization_budget() {
 
     let err = serde_json::to_string(&arena).unwrap_err().to_string();
     assert!(err.contains("too much data to serialize"), "{err}");
+}
+
+#[test]
+fn a_second_payload_key_is_rejected() {
+    for json in [
+        r#"{"__type":"array","__members":[],"__value":[]}"#,
+        r#"{"__type":"array","__value":[1],"__value":[2]}"#,
+        r#"{"__type":"object","__class":"A","__members":[],"__members":[]}"#,
+    ] {
+        let Err(error) = from_json(json) else {
+            panic!("{json}: accepted");
+        };
+        let error = error.to_string();
+        assert!(error.contains("only one"), "{json}: {error}");
+    }
 }

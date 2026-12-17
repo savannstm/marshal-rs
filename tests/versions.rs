@@ -613,6 +613,7 @@ fn convert_to_rewrites_1_8_and_untagged_regexps() {
 }
 
 #[test]
+#[allow(clippy::similar_names)]
 fn convert_to_rewrites_symbols_ivars_and_old_modules() {
     use marshal_rs::{ENCODING_ASCII_8BIT, ENCODING_CUSTOM};
 
@@ -679,4 +680,106 @@ fn convert_error_formats_value_and_reason() {
     let formatted = format!("{err}");
     assert!(formatted.contains("cannot be converted"), "{formatted}");
     assert!(formatted.contains(err.reason), "{formatted}");
+}
+
+/// Every `encoding` string in a symbol's wrapper takes an object-link slot, not only the one that wins, and so does
+/// the string of a wrapper on a symbol link.
+#[test]
+fn every_encoding_name_in_a_symbol_wrapper_takes_a_link_slot() {
+    let twice = b"\x04\x08[\x07I:\x06a\x07:\x0dencoding\"\x0aUTF-8:\x0dencoding\"\x0eShift_JIS@\x06";
+    for arena in [load(twice).unwrap(), load_as(twice, RubyVersion::V4_0).unwrap()] {
+        let link = ValueRef::root(&arena).array().nth(1).unwrap();
+        assert_eq!(link.as_bytes(), Some(b"UTF-8".as_slice()));
+    }
+
+    let on_link = b"\x04\x08[\x08:\x06aI;\x00\x06:\x0dencoding\"\x0aUTF-8@\x06";
+    let arena = load(on_link).unwrap();
+    let link = ValueRef::root(&arena).array().nth(2).unwrap();
+    assert_eq!(link.as_bytes(), Some(b"UTF-8".as_slice()));
+}
+
+#[test]
+fn a_versioned_builder_refuses_object_ivars_the_version_cannot_load() {
+    let mut arena = Arena::builder_for(RubyVersion::V4_0);
+    let yes = arena.push_bool(true);
+    for name in [b"E".as_slice(), b"encoding", b"K"] {
+        assert!(arena.push_object(b"Foo".to_vec(), &[(name.to_vec(), yes)]).is_none());
+    }
+    assert!(arena.push_object(b"Foo".to_vec(), &[(b"@a".to_vec(), yes)]).is_some());
+    // A struct's members are not instance variables.
+    assert!(arena.push_struct(b"Foo".to_vec(), &[(b"E".to_vec(), yes)]).is_some());
+}
+
+#[test]
+fn a_versioned_builder_refuses_symbol_bytes_its_encoding_does_not_have() {
+    let e_acute = "é".as_bytes();
+    for version in [RubyVersion::V1_9_2, RubyVersion::V2_7, RubyVersion::V4_0] {
+        let mut arena = Arena::builder_for(version);
+        // Ruby 2.7 takes any bytes in US-ASCII.
+        let takes = version == RubyVersion::V2_7;
+        assert_eq!(
+            arena
+                .push_symbol_with_encoding_name(e_acute.to_vec(), b"US-ASCII")
+                .is_some(),
+            takes
+        );
+        assert!(
+            arena
+                .push_symbol_with_encoding(vec![0xff], marshal_rs::ENCODING_UTF_8)
+                .is_none()
+        );
+        let symbol = arena.push_symbol(e_acute.to_vec());
+        assert_eq!(arena.set_encoding_name(symbol, b"US-ASCII"), takes);
+        assert_eq!(arena.set_encoding(symbol, marshal_rs::ENCODING_US_ASCII), takes);
+        arena.set_root(symbol);
+        load_as(&dump(&arena), version).expect("a refusal leaves the symbol loadable");
+    }
+    // Ruby 1.8 has no encodings to check, and an unversioned arena follows no Ruby.
+    for mut arena in [Arena::builder(), Arena::builder_for(RubyVersion::V1_8_7)] {
+        assert!(
+            arena
+                .push_symbol_with_encoding_name(e_acute.to_vec(), b"US-ASCII")
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn the_last_encoding_ivar_wins_over_an_earlier_custom_one() {
+    // `I"" 2 :encoding "zz" ; 0 "yy"`, then the same with `:E true` last.
+    let custom = b"\x04\x08I\"\x00\x07:\x0dencoding\"\x07zz;\x00\"\x07yy";
+    let utf8 = b"\x04\x08I\"\x00\x07:\x0dencoding\"\x07zz:\x06ET";
+    for (bytes, name) in [(&custom[..], &b"yy"[..]), (&utf8[..], &b"UTF-8"[..])] {
+        let arena = load(bytes).unwrap();
+        let value = marshal_rs::ValueRef::root(&arena);
+        assert_eq!(value.encoding_name(), Some(name));
+        assert_eq!(arena.custom_encoding_of(value.id()), (name == b"yy").then_some(name));
+    }
+}
+
+#[test]
+fn ruby_1_9_takes_more_lead_bytes_in_the_big5_extensions() {
+    for (version, takes) in [(RubyVersion::V1_9_3, true), (RubyVersion::V2_7, false)] {
+        let mut arena = Arena::builder_for(version);
+        for name in [&b"Big5-HKSCS"[..], b"Big5-UAO", b"CP951"] {
+            assert_eq!(
+                arena.push_symbol_with_encoding_name(vec![0x88, b'm'], name).is_some(),
+                takes
+            );
+        }
+        assert!(
+            arena
+                .push_symbol_with_encoding_name(vec![0x88, b'm'], b"Big5")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn version_names_round_trip_and_unknown_names_are_refused() {
+    for version in RubyVersion::ALL {
+        assert_eq!(RubyVersion::from_name(version.name()), Some(version));
+    }
+    assert_eq!(RubyVersion::from_name("4.1"), None);
+    assert_eq!(RubyVersion::from_name(""), None);
 }

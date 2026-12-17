@@ -58,6 +58,9 @@ pub fn load_as(bytes: &[u8], version: RubyVersion) -> Result<Arena<'_>, ReadErro
 ///
 /// Returns [`ReadError`] if any of the streams isn't a well-formed Marshal 4.8 stream. Its offset counts from
 /// the start of that stream, not of `bytes`.
+///
+/// Every stream takes an [`Arena`] of its own, which weighs several hundred bytes however short the stream is: bound
+/// the size of untrusted input.
 pub fn load_many(bytes: &[u8]) -> Result<Vec<Arena<'_>>, ReadError> {
     load_all(bytes, None)
 }
@@ -72,6 +75,9 @@ pub fn load_many_as(bytes: &[u8], version: RubyVersion) -> Result<Vec<Arena<'_>>
     load_all(bytes, Some(version))
 }
 
+// shortcut: every remaining slice must fit in `i32::MAX` bytes (`Reader::new`), so a file over 2 GiB fails even when
+// each stream in it is small; split such a file yourself. Each stream also costs an `Arena` (about 450 bytes) even
+// when it is 3 bytes long, so cap the input size for untrusted data.
 fn load_all(bytes: &[u8], version: Option<RubyVersion>) -> Result<Vec<Arena<'_>>, ReadError> {
     let mut arenas = Vec::new();
     let mut offset = 0;
@@ -726,10 +732,10 @@ fn tag_encoding(arena: &mut Arena<'_>, target: ValueId, node: Node, id: u8, cust
         }
         _ => unreachable!("apply_ivar_pair only calls this for Bytes/Str/Regexp targets"),
     };
-    if was_custom {
-        arena.replace_custom_encoding(target, custom);
-    } else if let Some(blob) = custom {
-        arena.add_custom_encoding(target, blob);
+    if let Some(blob) = custom {
+        arena.custom_encodings.insert(target, blob);
+    } else if was_custom {
+        arena.custom_encodings.remove(&target);
     }
     arena.set_node(target, updated);
 }
@@ -746,10 +752,10 @@ struct Scratch {
     /// The arena's [`SymId`] for each entry of the reader's symbol table, in table order (`UNSEEN` for those not
     /// met yet).
     symbol_ids: Vec<SymId>,
-    /// The string node of an encoding name a symbol carried inline. Ruby numbers it right after the object the
-    /// symbol belongs to, so it takes its slot in the object-link table only once that object has: see
+    /// The string nodes of the encoding names a symbol carried inline. Ruby numbers them right after the object the
+    /// symbol belongs to, so they take their slots in the object-link table only once that object has: see
     /// [`Scratch::flush`].
-    pending_name: Option<ValueId>,
+    pending_names: Vec<ValueId>,
     /// `_dump` values read inside a `TYPE_IVAR` wrapper, which take their slot in the object-link table after
     /// their instance variables: see [`Scratch::number_unnumbered`].
     unnumbered: Vec<ValueId>,
@@ -774,9 +780,16 @@ impl Scratch {
         arena: &mut Arena<'a>,
         bytes: &'a [u8],
     ) -> Result<SymId, ReadError> {
+        for &name in reader.shadowed_names() {
+            self.name_node(arena, name);
+        }
         let index = reader.last_symbol() as usize;
         if let Some(&id) = self.symbol_ids.get(index) {
             if id != Self::UNSEEN {
+                // A wrapper on a symbol link leaves the symbol alone, but its name string is still an object.
+                if let SymbolEncoding::Named(name) = reader.last_symbol_encoding() {
+                    self.name_node(arena, name);
+                }
                 return Ok(id);
             }
         }
@@ -792,13 +805,8 @@ impl Scratch {
             }
             SymbolEncoding::Named(name) => {
                 self.refuse_symbol(bytes, name)?;
-                let mut node = Node::new(Kind::Bytes);
-                node.a = arena.push_blob(Cow::Borrowed(name));
-                let name_node = arena.push_node(node);
-                self.named.insert(name_node);
-                arena.name_nodes.push(name_node);
-                self.pending_name = Some(name_node);
-                self.encoding_of_name(arena, node.a)
+                let blob = self.name_node(arena, name);
+                self.encoding_of_name(arena, blob)
             }
             SymbolEncoding::NamedLink(idx) => {
                 let linked = arena.resolve_link(idx).ok_or(ReadError::UnknownObjectLink { idx })?;
@@ -825,6 +833,18 @@ impl Scratch {
         }
         self.symbol_ids[index] = id;
         Ok(id)
+    }
+
+    /// Keeps an encoding name read inside a symbol's wrapper as a string node, pending its object-link slot.
+    /// Returns its blob.
+    fn name_node<'a>(&mut self, arena: &mut Arena<'a>, name: &'a [u8]) -> u32 {
+        let mut node = Node::new(Kind::Bytes);
+        node.a = arena.push_blob(Cow::Borrowed(name));
+        let id = arena.push_node(node);
+        self.named.insert(id);
+        arena.name_nodes.push(id);
+        self.pending_names.push(id);
+        node.a
     }
 
     /// Refuses, for Ruby 1.9 and later, a symbol tagged with an encoding `name` that has a NUL in it, or whose `bytes`
@@ -870,11 +890,11 @@ impl Scratch {
         }
     }
 
-    /// Gives the encoding name the last symbol carried inline its slot in the object-link table. Ruby numbers
+    /// Gives the encoding names the last symbol carried inline their slots in the object-link table. Ruby numbers
     /// an `Object` or `Struct` before its class name's encoding (so this runs once the object has its slot), and
     /// every other value after it (so this runs before).
     fn flush(&mut self, arena: &mut Arena<'_>) {
-        if let Some(id) = self.pending_name.take() {
+        for id in self.pending_names.drain(..) {
             arena.push_link_entry(id);
         }
     }

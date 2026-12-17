@@ -4,16 +4,7 @@
 use marshal_rs::bignum::{decimal_to_le_bytes, le_bytes_to_decimal};
 use marshal_rs::{Arena, RubyVersion, dump, load, load_as};
 
-const VERSIONS: [RubyVersion; 8] = [
-    RubyVersion::V1_8_1,
-    RubyVersion::V1_8_7,
-    RubyVersion::V1_9_2,
-    RubyVersion::V1_9_3,
-    RubyVersion::V2_7,
-    RubyVersion::V3_3,
-    RubyVersion::V3_4,
-    RubyVersion::V4_0,
-];
+const VERSIONS: [RubyVersion; 8] = RubyVersion::ALL;
 
 fn main() {
     afl::fuzz!(|data: &[u8]| {
@@ -54,6 +45,7 @@ fn f64_from_slice(tail: &[u8]) -> f64 {
 }
 
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::option_if_let_else)]
 fn build(data: &[u8]) {
     let mut arena = match data.first().copied().unwrap_or(0) % 9 {
         0 => Arena::builder(),
@@ -111,6 +103,14 @@ fn build(data: &[u8]) {
             20 => drop(arena.take_bytes_content(a)),
             21 => drop(arena.push_class(name)),
             22 => drop(arena.clear_user_class(a)),
+            // Converting midway, so that later operations run on a converted arena, and a refusal changes nothing.
+            23 => {
+                let before = dump(&arena);
+                let untagged = (b % 2 == 0).then_some(&b"UTF-8"[..]);
+                if arena.convert_to(VERSIONS[a as usize % 8], untagged).is_err() {
+                    assert!(dump(&arena) == before, "a failed conversion changed the arena");
+                }
+            }
             24 => drop(arena.push_bool(a % 2 == 0)),
             25 => drop(arena.push_bignum(b % 2 == 0, vec![a as u8, b as u8, c as u8])),
             26 => drop(arena.push_regexp(name, c as u8)),
@@ -161,7 +161,12 @@ fn build(data: &[u8]) {
     }
 
     let first = dump(&arena);
-    let reloaded = load(&first).expect("own output must load");
+    // A versioned arena writes floats as its Ruby does, which only that version reads back byte for byte.
+    let reloaded = match arena.version() {
+        Some(version) => load_as(&first, version),
+        None => load(&first),
+    }
+    .expect("own output must load");
     assert!(dump(&reloaded) == first, "dump is not stable");
     drop(reloaded);
 

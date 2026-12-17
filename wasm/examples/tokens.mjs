@@ -12,11 +12,11 @@ assert.equal(array.type, "array");
 writer.writeArrayHeader(array.length);
 // Copy the array, adding one to every integer.
 for (let left = array.length; left > 0; left--) {
-  const token = reader.next();
-  if (token.type === "fixnum") writer.writeFixnum(token.value + 1);
-  else if (token.type === "true" || token.type === "false") writer.writeBool(token.type === "true");
-  else if (token.type === "nil") writer.writeNil();
-  else throw new Error(`unexpected ${token.type}`);
+    const token = reader.next();
+    if (token.type === "fixnum") writer.writeFixnum(token.value + 1);
+    else if (token.type === "true" || token.type === "false") writer.writeBool(token.type === "true");
+    else if (token.type === "nil") writer.writeNil();
+    else throw new Error(`unexpected ${token.type}`);
 }
 reader.free();
 

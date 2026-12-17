@@ -1,2 +1,7 @@
 capi/**/*.c linguist-vendored
 capi/**/*.h linguist-vendored
+**/examples/** linguist-detectable=false
+python/tests/**/*.py linguist-detectable=false
+wasm/tests/**/*.mjs linguist-detectable=false
+wasm/tests/**/*.cjs linguist-detectable=false
+wasm/tests/**/*.html linguist-detectable=false

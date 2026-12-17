@@ -5,6 +5,19 @@ import marshal_rs as m
 
 
 class WireTests(unittest.TestCase):
+    def test_a_failed_reader_stays_failed(self):
+        reader = m.Reader(b'\x04\x08"\x0aab')
+        for _ in range(2):
+            with self.assertRaises(m.ReadError) as raised:
+                reader.next_token()
+            self.assertEqual(raised.exception.code, "length_overflow")
+
+    def test_a_token_that_does_not_fit_leaves_nothing(self):
+        writer = m.Writer(capacity=3)
+        with self.assertRaises(m.WriteError):
+            writer.write_chunk(b"abcdef")
+        self.assertEqual(writer.written(), b"")
+
     def test_packed_int(self):
         for value in [-(2**31), -65536, -124, -1, 0, 122, 123, 256, 2**31 - 1]:
             data = m.encode_int(value)
@@ -87,35 +100,6 @@ class WireTests(unittest.TestCase):
             m.Reader(data, symbol_capacity=1).next_symbol()
         self.assertEqual(exc.exception.code, "symbol_table_full")
 
-        class Table:
-            def __init__(self):
-                self.spans = []
-
-            def push(self, span):
-                self.spans.append(span)
-                return len(self.spans) - 1
-
-            def get(self, index):
-                return self.spans[index]
-
-        table = Table()
-        self.assertEqual(len(list(m.Reader(data, symbols=table))), 3)
-        self.assertEqual(table.spans[0], m.Span(5, 1))
-        with self.assertRaises(IndexError):
-            next(m.Reader(b"\x04\x08;\x06", symbols=Table()))
-        with self.assertRaises(ValueError):
-            m.Reader(data, symbol_capacity=1, symbols=table)
-
-        class FailingPush:
-            def push(self, span):
-                raise RuntimeError("push boom")
-
-            def get(self, index):
-                return None
-
-        with self.assertRaisesRegex(RuntimeError, "push boom"):
-            next(m.Reader(b"\x04\x08:\x06a", symbols=FailingPush()))
-
     def test_output(self):
         w = m.Writer(capacity=2)
         w.write_header()
@@ -139,7 +123,10 @@ class WireTests(unittest.TestCase):
             def write(self, data):
                 return super().write(data[:1])
 
-        out = Partial()
+        with self.assertRaises(m.WriteError):
+            m.Writer(sink=Partial()).write_header()
+
+        out = io.BytesIO()
         w = m.Writer(sink=out)
         with self.assertRaises(ValueError):
             w.written()
@@ -149,6 +136,22 @@ class WireTests(unittest.TestCase):
         out.close()
         with self.assertRaises(ValueError):
             w.write_nil()
+
+    def test_sink_gets_one_write_per_token(self):
+        class Counting:
+            def __init__(self):
+                self.calls = []
+
+            def write(self, data):
+                self.calls.append(data)
+                return len(data)
+
+        sink = Counting()
+        writer = m.Writer(sink=sink)
+        writer.write_fixnum(300)
+        writer.write_bignum(False, b"\x01\x02\x03")
+        self.assertEqual(len(sink.calls), 2)
+        self.assertEqual(sink.calls[0], b"i\x02\x2c\x01")
 
         class BadSink:
             def __init__(self, result):
@@ -182,3 +185,36 @@ class WireTests(unittest.TestCase):
             m.load(b"\x04\x08I:\x06a\x06:\x0dencodingi\x06")
         self.assertEqual(exc.exception.code, "unsupported")
         self.assertTrue(exc.exception.reason)
+
+    def test_reader_versions_and_symbol_encodings(self):
+        for wrapper, kind in [(b"T", "utf8"), (b"F", "us_ascii")]:
+            r = m.Reader(b"\x04\x08I:\x06x\x06:\x06E" + wrapper)
+            r.next_symbol()
+            self.assertEqual(r.last_symbol_encoding.kind, kind)
+        r = m.Reader(b'\x04\x08I:\x06x\x06:\x0dencoding@\x06')
+        r.next_symbol()
+        self.assertEqual(r.last_symbol_encoding, m.SymbolEncoding("named_link", 1))
+
+        refused = [
+            ("1.9.3", b"\x04\x08:\x07\xc3\xa9"),
+            ("2.7", b"\x04\x08I;\x00\x06:\x06ET"),
+            ("4.0", b'\x04\x08I:\x06x\x06:\x0dencodingT'),
+        ]
+        for version, data in refused:
+            r = m.Reader(data) if version != "2.7" else m.Reader(b"\x04\x08:\x06x" + data[2:])
+            r.set_version(version)
+            if version == "2.7":
+                r.next_symbol()
+            with self.assertRaises(m.ReadError) as exc:
+                r.next_symbol()
+            self.assertEqual(exc.exception.code, "unsupported")
+
+    def test_sink_cannot_reenter_the_writer(self):
+        class Reentrant:
+            def write(self, data):
+                writer.write_nil()
+                return len(data)
+
+        writer = m.Writer(sink=Reentrant())
+        with self.assertRaisesRegex(RuntimeError, "[Bb]orrowed"):
+            writer.write_header()

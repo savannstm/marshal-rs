@@ -18,6 +18,17 @@
 pub const MAJOR_VERSION: u8 = 4;
 pub const MINOR_VERSION: u8 = 8;
 
+/// The largest length, count or index a stream can hold: a packed `i32`. The builders panic on a longer payload, so
+/// bindings check against this first.
+pub const MAX_LEN: usize = i32::MAX as usize;
+
+/// Whether `len` can be written as a length, count or index. The one check every binding makes before calling a
+/// [`crate::writer::Writer`] method, which panics otherwise.
+#[must_use]
+pub const fn fits_len(len: usize) -> bool {
+    len <= MAX_LEN
+}
+
 /// A Ruby whose conventions a load or a build can follow. Every one reads and writes format 4.8.
 ///
 /// 2.7 stands for 2.7.8, and 3.3 and later for the latest patch release of that branch.
@@ -36,6 +47,39 @@ pub enum RubyVersion {
 }
 
 impl RubyVersion {
+    /// Every version, oldest first. New versions are appended: the C API takes an index into this list.
+    pub const ALL: [Self; 8] = [
+        Self::V1_8_1,
+        Self::V1_8_7,
+        Self::V1_9_2,
+        Self::V1_9_3,
+        Self::V2_7,
+        Self::V3_3,
+        Self::V3_4,
+        Self::V4_0,
+    ];
+
+    /// The version's name as the bindings spell it: `1.8.1`, `2.7`, `4.0`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::V1_8_1 => "1.8.1",
+            Self::V1_8_7 => "1.8.7",
+            Self::V1_9_2 => "1.9.2",
+            Self::V1_9_3 => "1.9.3",
+            Self::V2_7 => "2.7",
+            Self::V3_3 => "3.3",
+            Self::V3_4 => "3.4",
+            Self::V4_0 => "4.0",
+        }
+    }
+
+    /// The version [`Self::name`] gives that name to.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|version| version.name() == name)
+    }
+
     /// Ruby 1.8: strings and symbols have no encodings.
     #[inline]
     pub(crate) const fn is_1_8(self) -> bool {

@@ -439,11 +439,11 @@ static void test_tokens_and_versions(void) {
     MrsWriter writer = { out_buf, sizeof(out_buf), 0 };
     MrsToken token;
     CHECK(mrs_write_header(&writer));
-    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_BEGIN_ARRAY && token.count == 2);
+    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_KIND_ARRAY && token.count == 2);
     CHECK(mrs_write_array_header(&writer, token.count));
-    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_FIXNUM && token.value == 1);
+    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_KIND_FIXNUM && token.value == 1);
     CHECK(mrs_write_fixnum(&writer, token.value));
-    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_SYMBOL && token.data_len == 1);
+    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_KIND_SYMBOL && token.data_len == 1);
     CHECK(mrs_write_symbol(&writer, token.data, token.data_len));
     CHECK(!mrs_reader_next(reader, &token));
     CHECK(mrs_reader_error(reader) == MRS_ERROR_UNEXPECTED_EOF);

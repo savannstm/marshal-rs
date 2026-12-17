@@ -8,7 +8,7 @@
 
 use crate::read_error;
 use js_sys::{Object, Reflect, Uint8Array};
-use marshal_rs::{Reader, ReaderState, Span, Token, writer::Writer};
+use marshal_rs::{Reader, ResumableReader, Token, writer::Writer};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -80,9 +80,7 @@ fn token_object(token: Token<'_>) -> JsValue {
 #[wasm_bindgen]
 pub struct TokenReader {
     buf: Vec<u8>,
-    symbols: Vec<Span>,
-    state: ReaderState,
-    failed: Option<marshal_rs::ReadError>,
+    inner: ResumableReader,
 }
 
 impl TokenReader {
@@ -90,18 +88,7 @@ impl TokenReader {
         &mut self,
         read: impl FnOnce(&mut Reader<'_, '_>) -> Result<T, marshal_rs::ReadError>,
     ) -> Result<T, JsValue> {
-        if let Some(error) = self.failed {
-            return Err(read_error(&error));
-        }
-        let result = Reader::resume(&self.buf, &mut self.symbols, &self.state).and_then(|mut reader| {
-            let value = read(&mut reader)?;
-            self.state = reader.checkpoint();
-            Ok(value)
-        });
-        result.map_err(|error| {
-            self.failed = Some(error);
-            read_error(&error)
-        })
+        self.inner.step(&self.buf, read).map_err(|error| read_error(&error))
     }
 }
 
@@ -112,16 +99,8 @@ impl TokenReader {
     /// Throws a `MarshalError` unless `bytes` starts with a Marshal header.
     #[wasm_bindgen(constructor)]
     pub fn new(buf: Vec<u8>) -> Result<Self, JsValue> {
-        let mut symbols = Vec::new();
-        let state = Reader::new(&buf, &mut symbols)
-            .map_err(|error| read_error(&error))?
-            .checkpoint();
-        Ok(Self {
-            buf,
-            symbols,
-            state,
-            failed: None,
-        })
+        let inner = ResumableReader::new(&buf, None).map_err(|error| read_error(&error))?;
+        Ok(Self { buf, inner })
     }
 
     /// The next token. There is no end-of-stream token: the caller counts the values each container
@@ -131,6 +110,7 @@ impl TokenReader {
     ///
     /// Throws a `MarshalError` on a bad stream.
     #[wasm_bindgen(unchecked_return_type = "MarshalToken")]
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<JsValue, JsValue> {
         self.read(|reader| reader.next().map(token_object))
     }
@@ -141,6 +121,7 @@ impl TokenReader {
     ///
     /// Throws a `MarshalError` on a bad stream.
     #[wasm_bindgen(js_name = nextIvarCount)]
+    #[allow(clippy::redundant_closure_for_method_calls)]
     pub fn next_ivar_count(&mut self) -> Result<u32, JsValue> {
         self.read(|reader| reader.next_ivar_count())
     }
@@ -176,17 +157,17 @@ impl Default for TokenWriter {
 }
 
 fn check_u32_len(len: u32) -> Result<u32, JsValue> {
-    if len > i32::MAX as u32 {
+    if !marshal_rs::wire::fits_len(len as usize) {
         return Err(crate::marshal_error("length_overflow", None, "length exceeds i32::MAX"));
     }
     Ok(len)
 }
 
-fn check_slice_len(bytes: &[u8]) -> Result<&[u8], JsValue> {
-    if i32::try_from(bytes.len()).is_err() {
+fn check_slice(bytes: &[u8]) -> Result<(), JsValue> {
+    if !marshal_rs::wire::fits_len(bytes.len()) {
         return Err(crate::marshal_error("length_overflow", None, "length exceeds i32::MAX"));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 macro_rules! write_fn {
@@ -206,6 +187,12 @@ macro_rules! write_fn {
 }
 
 write_fn! {
+    /// The `I` tag that wraps a value followed by its instance variables.
+    ivar_wrap as writeIvarWrapTag() => write_ivar_wrap_tag;
+    /// The `e` tag that precedes an `extend`ed module's name.
+    extended as writeExtendedTag() => write_extended_tag;
+    /// The `C` tag that precedes a built-in subclass's name.
+    uclass as writeUClassTag() => write_uclass_tag;
     /// The two-byte stream header.
     header as writeHeader() => write_header;
     /// One raw byte, such as the type tag of a construct with no method of its own.
@@ -218,6 +205,47 @@ write_fn! {
     fixnum as writeFixnum(value: i32) => write_fixnum;
 }
 
+/// `write_fn!` for a method that takes a byte slice (`$data`, one of its arguments), which a length above `i32::MAX`
+/// would not fit.
+macro_rules! write_bytes_fn {
+    ($($(#[$meta:meta])* $name:ident as $js:ident($($arg:ident: $ty:ty),*) checks $data:ident => $method:ident;)*) => {
+        #[wasm_bindgen]
+        impl TokenWriter {
+            $(
+                $(#[$meta])*
+                ///
+                /// # Errors
+                ///
+                /// Throws a `MarshalError` (`length_overflow`) if the bytes are longer than `0x7fff_ffff`.
+                #[wasm_bindgen(js_name = $js)]
+                pub fn $name(&mut self, $($arg: $ty),*) -> Result<(), JsValue> {
+                    check_slice($data)?;
+                    // Writing to a `Vec` cannot fail.
+                    let Ok(()) = self.writer.$method($($arg),*);
+                    Ok(())
+                }
+            )*
+        }
+    };
+}
+
+write_bytes_fn! {
+    /// A float from its Marshal text.
+    float as writeFloat(text: &[u8]) checks text => write_float;
+    /// A string's bytes, with no encoding.
+    string as writeString(data: &[u8]) checks data => write_string_bytes;
+    /// A symbol seen for the first time.
+    symbol as writeSymbol(name: &[u8]) checks name => write_symbol_new;
+    /// A class reference, by path.
+    class as writeClass(path: &[u8]) checks path => write_class_name;
+    /// A big integer from its little-endian magnitude.
+    bignum as writeBignum(negative: bool, magnitude: &[u8]) checks magnitude => write_bignum;
+    /// A module reference, by path; `old` writes the legacy tag.
+    module as writeModule(path: &[u8], old: bool) checks path => write_module_name;
+    /// A regexp's source and options.
+    regexp as writeRegexp(source: &[u8], options: u8) checks source => write_regexp;
+}
+
 #[wasm_bindgen]
 impl TokenWriter {
     /// A length or count, as a packed integer.
@@ -228,61 +256,6 @@ impl TokenWriter {
     #[wasm_bindgen(js_name = writeLength)]
     pub fn len(&mut self, value: u32) -> Result<(), JsValue> {
         let Ok(()) = self.writer.write_len(check_u32_len(value)?);
-        Ok(())
-    }
-
-    /// A big integer from its little-endian magnitude.
-    ///
-    /// # Errors
-    ///
-    /// Throws a `MarshalError` (`length_overflow`) if `magnitude` is longer than `i32::MAX` bytes.
-    #[wasm_bindgen(js_name = writeBignum)]
-    pub fn bignum(&mut self, negative: bool, magnitude: &[u8]) -> Result<(), JsValue> {
-        let Ok(()) = self.writer.write_bignum(negative, check_slice_len(magnitude)?);
-        Ok(())
-    }
-
-    /// A float from its Marshal text.
-    ///
-    /// # Errors
-    ///
-    /// Throws a `MarshalError` (`length_overflow`) if `text` is longer than `i32::MAX` bytes.
-    #[wasm_bindgen(js_name = writeFloat)]
-    pub fn float(&mut self, text: &[u8]) -> Result<(), JsValue> {
-        let Ok(()) = self.writer.write_float(check_slice_len(text)?);
-        Ok(())
-    }
-
-    /// A string's bytes, with no encoding.
-    ///
-    /// # Errors
-    ///
-    /// Throws a `MarshalError` (`length_overflow`) if `data` is longer than `i32::MAX` bytes.
-    #[wasm_bindgen(js_name = writeString)]
-    pub fn string(&mut self, data: &[u8]) -> Result<(), JsValue> {
-        let Ok(()) = self.writer.write_string_bytes(check_slice_len(data)?);
-        Ok(())
-    }
-
-    /// A regexp's source and options.
-    ///
-    /// # Errors
-    ///
-    /// Throws a `MarshalError` (`length_overflow`) if `source` is longer than `i32::MAX` bytes.
-    #[wasm_bindgen(js_name = writeRegexp)]
-    pub fn regexp(&mut self, source: &[u8], options: u8) -> Result<(), JsValue> {
-        let Ok(()) = self.writer.write_regexp(check_slice_len(source)?, options);
-        Ok(())
-    }
-
-    /// A symbol seen for the first time.
-    ///
-    /// # Errors
-    ///
-    /// Throws a `MarshalError` (`length_overflow`) if `name` is longer than `i32::MAX` bytes.
-    #[wasm_bindgen(js_name = writeSymbol)]
-    pub fn symbol(&mut self, name: &[u8]) -> Result<(), JsValue> {
-        let Ok(()) = self.writer.write_symbol_new(check_slice_len(name)?);
         Ok(())
     }
 

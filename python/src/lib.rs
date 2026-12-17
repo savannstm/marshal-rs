@@ -18,7 +18,7 @@ use error::{ConvertError, EnvelopeError, MarshalError, ReadError, WriteError, re
 use value::Value;
 
 use marshal_rs::{
-    RubyVersion,
+    Kind, RubyVersion, Tag,
     arena::NO_SYM,
     bignum::{MAX_CONVERTIBLE_BYTES, MAX_CONVERTIBLE_DIGITS},
     encoding::{ENCODING_ASCII_8BIT, ENCODING_CUSTOM, ENCODING_NAMES, ENCODING_US_ASCII, ENCODING_UTF_8},
@@ -35,27 +35,40 @@ use pyo3::{
     types::PyBytes,
 };
 
-const VERSIONS: [(&str, RubyVersion); 8] = [
-    ("1.8.1", RubyVersion::V1_8_1),
-    ("1.8.7", RubyVersion::V1_8_7),
-    ("1.9.2", RubyVersion::V1_9_2),
-    ("1.9.3", RubyVersion::V1_9_3),
-    ("2.7", RubyVersion::V2_7),
-    ("3.3", RubyVersion::V3_3),
-    ("3.4", RubyVersion::V3_4),
-    ("4.0", RubyVersion::V4_0),
-];
+/// How many `Kind`s there are. The match has no wildcard, so a new variant fails to compile until it is counted here
+/// and the Python `Kind` enum is extended to match.
+const fn kind_count() -> u8 {
+    const fn last(kind: Kind) -> u8 {
+        match kind {
+            Kind::Nil => 0,
+            Kind::True => 1,
+            Kind::False => 2,
+            Kind::Fixnum => 3,
+            Kind::Bignum => 4,
+            Kind::Float => 5,
+            Kind::Bytes => 6,
+            Kind::Str => 7,
+            Kind::Symbol => 8,
+            Kind::Regexp => 9,
+            Kind::Array => 10,
+            Kind::Hash => 11,
+            Kind::Struct => 12,
+            Kind::Object => 13,
+            Kind::Class => 14,
+            Kind::Module => 15,
+        }
+    }
+    last(Kind::Module) + 1
+}
 
 fn version_id(name: &str) -> PyResult<RubyVersion> {
-    VERSIONS
-        .iter()
-        .find(|(text, _)| *text == name)
-        .map(|&(_, v)| v)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown Ruby version {name:?}")))
+    RubyVersion::from_name(name).ok_or_else(|| PyValueError::new_err(format!("unknown Ruby version {name:?}")))
 }
 
 fn checked_len(len: usize) -> PyResult<usize> {
-    i32::try_from(len).map_err(|_| PyOverflowError::new_err("Marshal length exceeds i32::MAX"))?;
+    if !marshal_rs::wire::fits_len(len) {
+        return Err(PyOverflowError::new_err("Marshal length exceeds i32::MAX"));
+    }
     Ok(len)
 }
 
@@ -66,24 +79,27 @@ fn checked(bytes: &[u8]) -> PyResult<&[u8]> {
 
 /// Load one graph. Without a Ruby version, trailing bytes are errors.
 #[pyfunction(signature=(data, *, version=None))]
-fn load(py: Python<'_>, data: &[u8], version: Option<&str>) -> PyResult<Arena> {
+fn load(py: Python<'_>, data: &Bound<'_, PyBytes>, version: Option<&str>) -> PyResult<Arena> {
     let ruby = version.map(version_id).transpose()?;
-    py.detach(|| {
-        ruby.map_or_else(|| marshal_rs::load(data), |v| marshal_rs::load_as(data, v))
-            .map(|arena| Arena(arena.into_owned()))
-    })
-    .map_err(|e| read(py, e))
+    let bytes = data.as_bytes();
+    py.detach(|| ruby.map_or_else(|| marshal_rs::load(bytes), |v| marshal_rs::load_as(bytes, v)))
+        .map(|arena| Arena::borrowing(arena, data.clone().unbind()))
+        .map_err(|e| read(py, e))
 }
 
 /// Load every concatenated stream as a separate graph. Error offsets are stream-relative.
 #[pyfunction(signature=(data, *, version=None))]
-fn load_many(py: Python<'_>, data: &[u8], version: Option<&str>) -> PyResult<Vec<Arena>> {
+fn load_many(py: Python<'_>, data: &Bound<'_, PyBytes>, version: Option<&str>) -> PyResult<Vec<Arena>> {
     let ruby = version.map(version_id).transpose()?;
-    py.detach(|| {
-        ruby.map_or_else(|| marshal_rs::load_many(data), |v| marshal_rs::load_many_as(data, v))
-            .map(|arenas| arenas.into_iter().map(|arena| Arena(arena.into_owned())).collect())
-    })
-    .map_err(|e| read(py, e))
+    let bytes = data.as_bytes();
+    py.detach(|| ruby.map_or_else(|| marshal_rs::load_many(bytes), |v| marshal_rs::load_many_as(bytes, v)))
+        .map(|arenas| {
+            arenas
+                .into_iter()
+                .map(|arena| Arena::borrowing(arena, data.clone().unbind()))
+                .collect()
+        })
+        .map_err(|e| read(py, e))
 }
 
 /// Encode the graph reachable from the root as Marshal 4.8 bytes.
@@ -138,6 +154,15 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MAX_NESTING", MAX_NESTING)?;
     m.add("MAX_EQ_DEPTH", MAX_EQ_DEPTH)?;
     m.add("NO_SYM", NO_SYM)?;
+    // What the Python enums in `marshal_rs/__init__.py` copy; `test_api.py` compares them.
+    m.add("KIND_COUNT", kind_count())?;
+    m.add(
+        "TAG_BYTES",
+        (0..=u8::MAX)
+            .filter(|&byte| Tag::from_byte(byte).is_some())
+            .collect::<Vec<_>>(),
+    )?;
+    m.add("RUBY_VERSIONS", RubyVersion::ALL.map(RubyVersion::name))?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_function(wrap_pyfunction!(load_many, m)?)?;
     m.add_function(wrap_pyfunction!(dump, m)?)?;

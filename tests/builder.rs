@@ -428,6 +428,7 @@ fn is_found_as_key(stored: Build, probe: Build) -> bool {
     ValueRef::root(&arena).lookup(ValueRef::new(&other, wanted)).is_some()
 }
 
+#[allow(clippy::tuple_array_conversions)]
 fn one_and_symbol(arena: &mut Arena<'static>) -> marshal_rs::ValueId {
     let (one, symbol) = (arena.push_fixnum(1), arena.push_symbol(b"s".to_vec()));
     arena.push_array(&[one, symbol]).unwrap()
@@ -578,13 +579,17 @@ fn a_regexp_can_be_retagged_without_losing_its_options() {
 fn symbols_with_the_same_bytes_and_different_tags_stay_distinct() {
     let mut arena = Arena::builder();
     let plain = arena.push_symbol(b"x".to_vec());
-    let bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus");
-    let sjis = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS");
+    let bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus").unwrap();
+    let sjis = arena
+        .push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS")
+        .unwrap();
     let mut arena = arena.into_owned();
 
     // After `into_owned` the lookup is rebuilt; each tag still finds its own symbol.
-    let again_bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus");
-    let again_sjis = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS");
+    let again_bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus").unwrap();
+    let again_sjis = arena
+        .push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS")
+        .unwrap();
     let again_plain = arena.push_symbol(b"x".to_vec());
     let all = arena
         .push_array(&[plain, bogus, sjis, again_plain, again_bogus, again_sjis])
@@ -669,10 +674,18 @@ fn failed_slot_and_decorator_mutations_leave_the_arena_unchanged() {
 #[test]
 fn hash_lookup_distinguishes_symbol_encodings_and_matches_ascii_8bit_strings() {
     let mut arena = Arena::builder();
-    let iso = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"ISO-8859-1");
-    let win = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"Windows-1252");
-    let custom_a = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomA");
-    let custom_b = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomB");
+    let iso = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"ISO-8859-1")
+        .unwrap();
+    let win = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"Windows-1252")
+        .unwrap();
+    let custom_a = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomA")
+        .unwrap();
+    let custom_b = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomB")
+        .unwrap();
     let (v1, v2, v3) = (arena.push_fixnum(1), arena.push_fixnum(2), arena.push_fixnum(3));
     let hash = arena.push_hash(&[(iso, v1), (win, v2), (custom_a, v3)], None).unwrap();
 
@@ -909,4 +922,18 @@ fn dump_into_appends_multiple_arenas() {
     assert_eq!(loaded.len(), 2);
     assert_eq!(ValueRef::new(&loaded[0], loaded[0].root()).as_i64(), Some(1));
     assert_eq!(ValueRef::new(&loaded[1], loaded[1].root()).as_i64(), Some(2));
+}
+
+#[test]
+fn hash_columns_match_pairs_and_refuse_uneven_or_foreign_ids() {
+    let mut arena = Arena::builder();
+    let (one, two) = (arena.push_fixnum(1), arena.push_fixnum(2));
+    let by_columns = arena.push_hash_columns(&[one, two], &[two, one], Some(one)).unwrap();
+    let by_pairs = arena.push_hash(&[(one, two), (two, one)], Some(one)).unwrap();
+    arena.set_root(by_columns);
+    let first = dump(&arena);
+    arena.set_root(by_pairs);
+    assert_eq!(first, dump(&arena));
+    assert!(arena.push_hash_columns(&[one], &[], None).is_none());
+    assert!(arena.push_hash_columns(&[one], &[9999], None).is_none());
 }

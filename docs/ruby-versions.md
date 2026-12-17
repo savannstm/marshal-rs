@@ -9,7 +9,7 @@ what `Marshal.dump` writes. Measured on Windows builds (1.8 and 1.9 are 32-bit M
 ruby tests/ruby_versions/run.rb <ruby> <ruby> ...   # name every interpreter to compare
 ```
 
-The reproducers are in [`tests/ruby_versions/`](../tests/ruby_versions/). `run.rb` writes [`results.txt`](../tests/ruby_versions/results.txt), which groups the versions that answer alike. The ids in the tables below
+The reproducers are in [`tests/ruby_versions/`](../tests/ruby_versions/). `run.rb` prints its results, which group the versions that answer alike. The ids in the tables below
 (`L01`, `D33`, ...) are the ids there.
 
 | File | What it reproduces |
@@ -317,8 +317,6 @@ On Linux:
 - A 5-byte int of magnitude 2^30 or more is read correctly (`L13`), as a bignum.
 - An integer from 2^30 up to 2^62 is written as `l` each time it appears and never linked, though the `l` still takes a
   number in the link table (`S01.link_bignum_*`).
-
-`results.txt` holds the Windows run only.
 
 ## Not covered
 

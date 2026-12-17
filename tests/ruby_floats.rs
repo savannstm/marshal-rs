@@ -112,6 +112,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Whether two doubles are the same number: equal, or both NaN (the bits of a NaN are not part of the value).
+#[allow(clippy::float_cmp)]
 fn same_float(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }

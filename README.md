@@ -58,7 +58,7 @@ Changing a node updates every reference to it. To replace just one occurrence, c
 
 ### String encoding
 
-The crate never transcodes or validates text: a loaded string's bytes are exactly those on the wire. A string with an `E` or `encoding` ivar is `Kind::Str`, any other is `Kind::Bytes` (implicitly `ASCII-8BIT`). `Kind::Regexp` carries the same tag.
+The crate never transcodes or validates text: a loaded string's bytes are exactly those on the wire. A string with an `E` or `encoding` ivar that names an encoding other than `ASCII-8BIT` is `Kind::Str`; any other, an explicit `ASCII-8BIT` one included, is `Kind::Bytes`. `Kind::Regexp` carries the same tag.
 
 - `ValueRef::encoding_id` / `encoding_name` give the declared encoding, from a table of Ruby's ~100 encodings (`marshal_rs::encoding`). A name outside the table (a newer Ruby, a native extension) uses `ENCODING_CUSTOM` with a side table, and round-trips just the same.
 - `dump` rebuilds the `E`/`encoding` ivar from that tag, writing each encoding name once and linking to it afterwards, as Ruby does.
@@ -92,7 +92,7 @@ With the `serde` feature, `Arena` implements `Serialize` / `Deserialize` directl
 }
 ```
 
-- Object links and cycles are not preserved: shared or self-referential structure becomes independent copies.
+- Object links are not preserved: shared structure becomes independent copies. Cycles, and nesting over 256 levels, are an error.
 - The envelope carries no Ruby version. Use `convert_to` after reading one to target a Ruby.
 - Put `__type` first. An envelope that doesn't is buffered, costing time and memory.
 

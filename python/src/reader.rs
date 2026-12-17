@@ -7,145 +7,60 @@
 //! ```
 
 use crate::{error::read, version_id};
-use marshal_rs::{ReadError, Reader as Cursor, Span, SymbolEncoding, SymbolTable, Token, reader::ReaderState};
-use pyo3::{PyTraverseError, PyVisit, exceptions::PyValueError, prelude::*, sync::PyOnceLock, types::PyBytes};
-use std::cell::Cell;
-
-struct Symbols {
-    spans: Vec<Span>,
-    capacity: Option<usize>,
-    custom: Option<Py<PyAny>>,
-}
-
-struct Table<'a, 'py> {
-    symbols: &'a mut Symbols,
-    py: Python<'py>,
-    error: Cell<Option<PyErr>>,
-}
-
-impl SymbolTable for Table<'_, '_> {
-    fn push(&mut self, span: Span) -> Result<u32, ReadError> {
-        if let Some(custom) = &self.symbols.custom {
-            static SPAN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-            let result = SPAN
-                .get_or_try_init(self.py, || {
-                    self.py.import("marshal_rs")?.getattr("Span").map(Bound::unbind)
-                })
-                .and_then(|class| class.bind(self.py).call1((span.offset, span.len)))
-                .and_then(|arg| custom.bind(self.py).call_method1("push", (arg,)))
-                .and_then(|id| id.extract());
-            return result.map_err(|err| {
-                self.error.set(Some(err));
-                ReadError::SymbolTableFull
-            });
-        }
-        if self.symbols.capacity == Some(self.symbols.spans.len()) {
-            return Err(ReadError::SymbolTableFull);
-        }
-        SymbolTable::push(&mut self.symbols.spans, span)
-    }
-
-    fn get(&self, idx: u32) -> Option<Span> {
-        let Some(custom) = &self.symbols.custom else {
-            return SymbolTable::get(&self.symbols.spans, idx);
-        };
-        match custom
-            .bind(self.py)
-            .call_method1("get", (idx,))
-            .and_then(|v| v.extract::<Option<(u32, u32)>>())
-        {
-            Ok(span) => span.map(|(offset, len)| Span { offset, len }),
-            Err(err) => {
-                self.error.set(Some(err));
-                None
-            }
-        }
-    }
-}
+use marshal_rs::{ReadError, Reader as Cursor, ResumableReader, SymbolEncoding, Token};
+use pyo3::{prelude::*, sync::PyOnceLock, types::PyBytes};
 
 /// A pull parser over immutable Marshal bytes. Read ivar counts explicitly after their wrapped value.
 #[pyclass(module = "marshal_rs")]
 pub struct Reader {
     data: Py<PyBytes>,
-    state: ReaderState,
-    symbols: Symbols,
+    inner: ResumableReader,
 }
 
 impl Reader {
-    fn with_cursor<T>(&mut self, py: Python<'_>, op: impl FnOnce(&mut Cursor<'_, '_>) -> PyResult<T>) -> PyResult<T> {
-        let mut table = Table {
-            symbols: &mut self.symbols,
-            py,
-            error: Cell::new(None),
-        };
-        let mut cursor = Cursor::resume(self.data.as_bytes(py), &mut table, &self.state).map_err(|e| read(py, e))?;
-        let result = op(&mut cursor);
-        self.state = cursor.checkpoint();
-        if let Some(err) = table.error.take() {
-            return Err(err);
-        }
-        result
+    fn with_cursor<T>(
+        &mut self,
+        py: Python<'_>,
+        op: impl FnOnce(&mut Cursor<'_, '_>) -> Result<PyResult<T>, ReadError>,
+    ) -> PyResult<T> {
+        self.inner
+            .step(self.data.as_bytes(py), op)
+            .map_err(|error| read(py, error))?
     }
 }
 
 #[pymethods]
 impl Reader {
     #[new]
-    #[pyo3(signature=(data,*,version=None,symbol_capacity=None,symbols=None))]
-    fn new(
-        py: Python<'_>,
-        data: Py<PyBytes>,
-        version: Option<&str>,
-        symbol_capacity: Option<usize>,
-        symbols: Option<Py<PyAny>>,
-    ) -> PyResult<Self> {
-        if symbols.is_some() && symbol_capacity.is_some() {
-            return Err(PyValueError::new_err("choose either symbols or symbol_capacity"));
-        }
-        let mut table = Symbols {
-            spans: Vec::new(),
-            capacity: symbol_capacity,
-            custom: symbols,
-        };
-        let mut cursor = Cursor::new(data.as_bytes(py), &mut table.spans).map_err(|e| read(py, e))?;
+    #[pyo3(signature=(data,*,version=None,symbol_capacity=None))]
+    fn new(py: Python<'_>, data: Py<PyBytes>, version: Option<&str>, symbol_capacity: Option<usize>) -> PyResult<Self> {
+        let mut inner = ResumableReader::new(data.as_bytes(py), symbol_capacity).map_err(|e| read(py, e))?;
         if let Some(name) = version {
-            cursor.set_version(version_id(name)?);
+            inner.state_mut().set_version(version_id(name)?);
         }
-        let state = cursor.checkpoint();
-        Ok(Self {
-            data,
-            state,
-            symbols: table,
-        })
+        Ok(Self { data, inner })
     }
 
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.data)?;
-        visit.call(&self.symbols.custom)
-    }
-    fn __clear__(&mut self) {
-        self.symbols.custom = None;
-    }
     fn set_version(&mut self, version: &str) -> PyResult<()> {
-        self.state.set_version(version_id(version)?);
+        self.inner.state_mut().set_version(version_id(version)?);
         Ok(())
     }
 
     #[getter]
     const fn position(&self) -> usize {
-        self.state.position()
+        self.inner.state().position()
     }
     #[getter]
     fn remaining(&self, py: Python<'_>) -> usize {
-        self.state.remaining(self.data.as_bytes(py))
+        self.inner.state().remaining(self.data.as_bytes(py))
     }
     #[getter]
     const fn last_symbol(&self) -> u32 {
-        self.state.last_symbol()
+        self.inner.state().last_symbol()
     }
     #[getter]
     const fn last_symbol_wrapped(&self) -> bool {
-        self.state.last_symbol_wrapped()
+        self.inner.state().last_symbol_wrapped()
     }
 
     #[getter]
@@ -156,7 +71,7 @@ impl Reader {
                 py.import("marshal_rs")?.getattr("SymbolEncoding").map(Bound::unbind)
             })?
             .bind(py);
-        match self.state.last_symbol_encoding(self.data.as_bytes(py)) {
+        match self.inner.state().last_symbol_encoding(self.data.as_bytes(py)) {
             SymbolEncoding::Bare => kind.call1(("bare",)),
             SymbolEncoding::Utf8 => kind.call1(("utf8",)),
             SymbolEncoding::UsAscii => kind.call1(("us_ascii",)),
@@ -166,12 +81,10 @@ impl Reader {
     }
 
     fn next_symbol<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        self.with_cursor(py, |c| {
-            c.next_symbol().map(|b| PyBytes::new(py, b)).map_err(|e| read(py, e))
-        })
+        self.with_cursor(py, |c| c.next_symbol().map(|b| Ok(PyBytes::new(py, b))))
     }
     fn next_ivar_count(&mut self, py: Python<'_>) -> PyResult<u32> {
-        self.with_cursor(py, |c| c.next_ivar_count().map_err(|e| read(py, e)))
+        self.with_cursor(py, |c| c.next_ivar_count().map(Ok))
     }
     const fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
@@ -179,9 +92,9 @@ impl Reader {
     fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.with_cursor(py, |c| {
             if c.remaining() == 0 {
-                return Ok(None);
+                return Ok(Ok(None));
             }
-            read_token(py, c).map(Some)
+            read_token(py, c).map(|token| token.map(Some))
         })
     }
     /// Read one token, raising `ReadError` on unexpected end of input.
@@ -190,13 +103,16 @@ impl Reader {
     }
 }
 
-fn read_token<'py>(py: Python<'py>, c: &mut Cursor<'_, '_>) -> PyResult<Bound<'py, PyAny>> {
+fn read_token<'py>(py: Python<'py>, c: &mut Cursor<'_, '_>) -> Result<PyResult<Bound<'py, PyAny>>, ReadError> {
     static TOKEN: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-    let kind = TOKEN
-        .get_or_try_init(py, || py.import("marshal_rs")?.getattr("Token").map(Bound::unbind))?
-        .bind(py);
+    // Fetched before reading, so that a failed lookup does not consume a token.
+    let kind = match TOKEN.get_or_try_init(py, || py.import("marshal_rs")?.getattr("Token").map(Bound::unbind)) {
+        Ok(class) => class.bind(py),
+        Err(error) => return Ok(Err(error)),
+    };
+    let token = c.next()?;
     let bytes = |b: &[u8]| PyBytes::new(py, b);
-    match c.next().map_err(|e| read(py, e))? {
+    Ok(match token {
         Token::Nil => kind.call1(("nil",)),
         Token::True => kind.call1(("true",)),
         Token::False => kind.call1(("false",)),
@@ -220,5 +136,5 @@ fn read_token<'py>(py: Python<'py>, c: &mut Cursor<'_, '_>) -> PyResult<Bound<'p
         Token::BeginUClass { class } => kind.call1(("begin_uclass", bytes(class))),
         Token::BeginExtended { module } => kind.call1(("begin_extended", bytes(module))),
         Token::BeginIvar => kind.call1(("begin_ivar",)),
-    }
+    })
 }

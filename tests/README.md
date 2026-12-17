@@ -33,7 +33,7 @@ ruby tests/ruby_versions/run.rb <ruby> <ruby> ...
 
 ## Real Ruby
 
-`ruby_fixtures` needs Ruby 4 on `PATH` and the older ones named by `RUBY181`, `RUBY187` (also looked for in `C:\Ruby187`), `RUBY192`, `RUBY193`, `RUBY278`, `RUBY333` and `RUBY3412`. [`fixtures/install-rubies.sh`](fixtures/install-rubies.sh) installs them.
+`ruby_fixtures` needs Ruby 4 on `PATH` and the older ones named by `RUBY181`, `RUBY187` (also looked for in `C:\Ruby187`), `RUBY192`, `RUBY193`, `RUBY278`, `RUBY333` and `RUBY3412`. [`fixtures/install-rubies.sh`](fixtures/install-rubies.sh) installs 1.8.7, 1.9.3, 2.7, 3.3, 3.4 and 4.0, but not 1.8.1 or 1.9.2.
 
 `ruby_floats` and `ruby_matrix` take every interpreter in `RUBIES`, separated by `:` (`;` on Windows). Ruby's own bugs are listed in `KNOWN_FAILURES` in `ruby_matrix.rs`.
 

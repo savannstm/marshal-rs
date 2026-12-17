@@ -43,6 +43,7 @@ pub fn dump_into(arena: &Arena<'_>, out: &mut Vec<u8>) {
         encoding_names: BTreeMap::new(),
         name_nodes,
         work: Vec::new(),
+        float_text: Vec::new(),
     };
     let _: Result<(), core::convert::Infallible> = dumper.writer.write_header();
     dumper.write_value(arena.root());
@@ -64,6 +65,8 @@ struct Dumper<'o, 'r, 'a> {
     /// The first of the arena's `name_nodes` for each name.
     name_nodes: BTreeMap<&'r [u8], ValueId>,
     work: Vec<Work>,
+    /// Scratch for the text of the float being written.
+    float_text: Vec<u8>,
 }
 
 /// One pending write. Items are popped in the order the wire format wants them, so a container
@@ -257,12 +260,15 @@ impl<'r> Dumper<'_, 'r, '_> {
             }
 
             Kind::Float => {
-                let (mut text, tail) = self.arena.float_dump(id);
-                if let Some(tail) = tail {
+                // One buffer for every float, so that each costs no allocation.
+                let mut text = core::mem::take(&mut self.float_text);
+                text.clear();
+                if let Some(tail) = self.arena.float_dump_into(id, &mut text) {
                     text.push(0);
                     text.extend_from_slice(&tail);
                 }
                 let _ = self.writer.write_float(&text);
+                self.float_text = text;
             }
 
             // Same wire shape as `Bytes`; only the outer ivar wrap and trailing pair differ.
@@ -356,7 +362,8 @@ impl<'r> Dumper<'_, 'r, '_> {
             .writer
             .write_len(usize::from(encoding_id.is_some()) as u32 + extras.len() as u32);
         if let Some(encoding_id) = encoding_id {
-            self.write_trailing_encoding_ivar(encoding_id, target);
+            let arena = self.arena;
+            self.write_encoding_ivar(encoding_id, arena.custom_encoding_of(target));
         }
         for &(_, name, value) in extras.iter().rev() {
             self.work.push(Work::Value(value));
@@ -364,28 +371,20 @@ impl<'r> Dumper<'_, 'r, '_> {
         }
     }
 
-    /// Writes the single trailing ivar pair that follows an outer `TYPE_IVAR` wrap for a
-    /// `Kind::Str`/encoding-tagged `Kind::Regexp` value. `target` is the wrapped value's own id, needed to look
-    /// up a [`crate::encoding::ENCODING_CUSTOM`] name.
-    fn write_trailing_encoding_ivar(&mut self, encoding_id: u8, target: ValueId) {
-        let arena = self.arena;
-        self.write_encoding_ivar(encoding_id, arena.custom_encoding_of(target));
-    }
-
     /// The encoding pair of a string, regexp or symbol: `:E => true/false` for UTF-8/US-ASCII, otherwise
     /// `:encoding => "<name>"`. The name is written once per stream and linked afterwards.
     fn write_encoding_ivar(&mut self, encoding_id: u8, custom: Option<&'r [u8]>) {
         match encoding_id {
             crate::encoding::ENCODING_UTF_8 => {
-                self.write_symbol_of_e();
+                self.write_fixed_symbol(0, b"E");
                 let _ = self.writer.write_bool(true);
             }
             crate::encoding::ENCODING_US_ASCII => {
-                self.write_symbol_of_e();
+                self.write_fixed_symbol(0, b"E");
                 let _ = self.writer.write_bool(false);
             }
             id => {
-                self.write_symbol_of_encoding();
+                self.write_fixed_symbol(1, b"encoding");
                 let name = if id == crate::encoding::ENCODING_CUSTOM {
                     custom.unwrap_or(b"")
                 } else {
@@ -424,13 +423,5 @@ impl<'r> Dumper<'_, 'r, '_> {
         } else {
             let _ = self.writer.write_symbol_link(self.fixed_symbol_links[slot]);
         }
-    }
-
-    fn write_symbol_of_e(&mut self) {
-        self.write_fixed_symbol(0, b"E");
-    }
-
-    fn write_symbol_of_encoding(&mut self) {
-        self.write_fixed_symbol(1, b"encoding");
     }
 }

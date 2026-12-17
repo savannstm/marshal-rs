@@ -178,6 +178,7 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     }
 
     /// The text `dump` writes for a `Float` and its mantissa tail, if it writes one. `None` for any other kind.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn float_dump(&self) -> Option<(Vec<u8>, Option<Cow<'r, [u8]>>)> {
         (self.node().kind == Kind::Float).then(|| self.arena.float_dump(self.id))
     }
@@ -527,6 +528,7 @@ fn value_eq(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>) -> bool {
     value_eq_within(a, b, MAX_EQ_DEPTH, &mut { MAX_EQ_STEPS })
 }
 
+#[allow(clippy::float_cmp)]
 fn value_eq_within(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>, depth: usize, steps: &mut usize) -> bool {
     if a.id == b.id && core::ptr::eq(a.arena, b.arena) {
         return true;

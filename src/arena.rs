@@ -190,8 +190,8 @@ pub struct Arena<'a> {
     /// [`crate::encoding::ENCODING_ASCII_8BIT`] meaning no wrapper at all (see [`SymbolEncoding`](crate::SymbolEncoding)).
     pub(crate) sym_encodings: Vec<u8>,
     /// `(symbol, blob index)` for a symbol whose encoding name is not in [`crate::encoding::ENCODING_NAMES`]
-    /// (tagged [`crate::encoding::ENCODING_CUSTOM`]) - rare, so a side table, sorted by symbol.
-    pub(crate) sym_custom: Vec<(SymId, u32)>,
+    /// (tagged [`crate::encoding::ENCODING_CUSTOM`]) - rare, so a side table.
+    pub(crate) sym_custom: BTreeMap<SymId, u32>,
     /// Bare symbols written inside a `TYPE_IVAR` with no instance variables (Ruby 1.9's binary symbols), sorted.
     pub(crate) sym_wrapped: Vec<SymId>,
     /// Backing storage for string/bytes/float/bignum/class/module payloads.
@@ -200,19 +200,18 @@ pub struct Arena<'a> {
     pub(crate) links: Vec<ValueId>,
     /// `(ValueId, module)` for `Module#extend`ed values, in stream order.
     pub(crate) extensions: Vec<(ValueId, SymId)>,
-    /// `(ValueId, blob index)` for a `Str`/`Regexp` whose encoding name is not in the fixed table.
-    pub(crate) custom_encodings: Vec<(ValueId, u32)>,
+    /// The name's blob index for a `Str`/`Regexp` whose encoding name is not in the fixed table.
+    pub(crate) custom_encodings: BTreeMap<ValueId, u32>,
     /// String objects written for symbol encoding names; numbered like any object, so links can target them.
     pub(crate) name_nodes: Vec<ValueId>,
     /// `(target, name, value)` for instance variables besides the encoding, sorted by `target`.
     pub(crate) extra_ivars: Vec<(ValueId, SymId, ValueId)>,
     /// `(wrapper, body)` for `_dump_data`/`marshal_dump` wrappers, sorted by wrapper.
     pub(crate) wrappers: Vec<(ValueId, ValueId)>,
-    /// `(float, blob)` for a `Float` loaded with, or built with, its mantissa tail, sorted by float.
-    pub(crate) float_tails: Vec<(ValueId, u32)>,
-    /// `(float, blob)` for the text a `Float` with a tail came with, which `dump` writes with that tail; sorted by
-    /// float.
-    pub(crate) float_texts: Vec<(ValueId, u32)>,
+    /// The tail's blob for a `Float` loaded with, or built with, its mantissa tail.
+    pub(crate) float_tails: BTreeMap<ValueId, u32>,
+    /// The blob of the text a `Float` with a tail came with, which `dump` writes with that tail.
+    pub(crate) float_texts: BTreeMap<ValueId, u32>,
     pub(crate) root: ValueId,
     /// The Ruby the arena was loaded or is being built for; see [`Arena::version`].
     pub(crate) version: Option<RubyVersion>,
@@ -234,17 +233,17 @@ impl<'a> Arena<'a> {
             members: Vec::new(),
             symbols: Vec::new(),
             sym_encodings: Vec::new(),
-            sym_custom: Vec::new(),
+            sym_custom: BTreeMap::new(),
             sym_wrapped: Vec::new(),
             blobs: Vec::new(),
             links: Vec::new(),
             extensions: Vec::new(),
-            custom_encodings: Vec::new(),
+            custom_encodings: BTreeMap::new(),
             name_nodes: Vec::new(),
             extra_ivars: Vec::new(),
             wrappers: Vec::new(),
-            float_tails: Vec::new(),
-            float_texts: Vec::new(),
+            float_tails: BTreeMap::new(),
+            float_texts: BTreeMap::new(),
             root: 0,
             version: None,
             mantissa_bytes: None,
@@ -293,7 +292,11 @@ impl<'a> Arena<'a> {
         name: &[u8],
         value: ValueId,
     ) -> Option<&'static str> {
-        let node = self.node(target);
+        self.ivar_refusal_on(version, self.node(target), name, value)
+    }
+
+    /// [`Arena::ivar_refusal`] for a `node` that may not be in the arena yet.
+    fn ivar_refusal_on(&self, version: RubyVersion, node: &Node, name: &[u8], value: ValueId) -> Option<&'static str> {
         let value_node = self.node(value);
         if !version.is_1_8() && name == b"encoding" {
             if let Some(reason) = self.encoding_name_refusal(value) {
@@ -352,7 +355,8 @@ impl<'a> Arena<'a> {
             && reference
             && (version == RubyVersion::V2_7
                 || node.flags.contains(Flags::OLD_MODULE)
-                || count as usize + self.extra_ivars_of(target).len() > 1);
+                // Linear: `extra_ivars` is sorted only after the load, and this runs during it.
+                || count as usize + self.extra_ivars.iter().filter(|ivar| ivar.0 == target).count() > 1);
         refused.then_some("Ruby refuses instance variables on a class or module reference")
     }
 
@@ -421,8 +425,7 @@ impl<'a> Arena<'a> {
     /// The name of a symbol's tag when it is not in the fixed table ([`crate::encoding::ENCODING_CUSTOM`]).
     #[must_use]
     pub fn symbol_custom_encoding(&self, id: SymId) -> Option<&[u8]> {
-        let at = self.sym_custom.binary_search_by_key(&id, |&(sym, _)| sym).ok()?;
-        Some(self.blob(self.sym_custom[at].1))
+        self.sym_custom.get(&id).map(|&blob| self.blob(blob))
     }
 
     /// A symbol's encoding as Ruby sees it: its tag, or - with no tag - US-ASCII for an ASCII name and
@@ -498,17 +501,23 @@ impl<'a> Arena<'a> {
         Some(self.wrappers[at].1)
     }
 
-    /// `id`, or the body it stands for through nested wrappers. Bounded, so a cyclic stream
-    /// (`U:A U:B @0`) stops on a wrapper that reads as `nil`.
+    /// `id`, or the body it stands for through nested wrappers. A cyclic stream (`U:A U:B @0`) stops on a wrapper
+    /// that reads as `nil`; the walk is bounded by the cycle, not by how many wrappers the arena has.
     #[inline]
-    pub(crate) fn resolve(&self, mut id: ValueId) -> ValueId {
-        for _ in 0..=self.wrappers.len() {
-            match self.body_of(id) {
-                Some(body) => id = body,
-                None => return id,
+    pub(crate) fn resolve(&self, id: ValueId) -> ValueId {
+        // Floyd's cycle detection: `fast` takes two steps for each of `slow`'s one, so they meet inside any cycle.
+        let mut slow = id;
+        let mut fast = id;
+        loop {
+            let Some(body) = self.body_of(fast) else { return fast };
+            let Some(next) = self.body_of(body) else { return body };
+            fast = next;
+            // `slow` trails `fast` on the same chain, so it always has a body.
+            slow = self.body_of(slow).unwrap_or(slow);
+            if fast == slow {
+                return fast;
             }
         }
-        id
     }
 
     /// Leaves a class or module reference one `E`, holding the value set last, as Ruby does and
@@ -540,7 +549,6 @@ impl<'a> Arena<'a> {
     pub(crate) fn finish_load(&mut self) {
         self.extra_ivars.sort_by_key(|&(target, ..)| target);
         self.merge_path_tags();
-        self.custom_encodings.sort_by_key(|&(target, _)| target);
         self.wrappers.sort_by_key(|&(wrapper, _)| wrapper);
         // Extensions complete innermost-first, so a value's run comes out in reverse stream order.
         self.extensions.sort_by_key(|&(target, _)| target);
@@ -569,11 +577,7 @@ impl<'a> Arena<'a> {
     #[must_use]
     pub fn custom_encoding_of(&self, id: ValueId) -> Option<&[u8]> {
         let id = self.resolve(id);
-        let at = self
-            .custom_encodings
-            .binary_search_by_key(&id, |&(target, _)| target)
-            .ok()?;
-        Some(self.blob(self.custom_encodings[at].1))
+        self.custom_encodings.get(&id).map(|&blob| self.blob(blob))
     }
 
     pub(crate) fn push_node(&mut self, node: Node) -> ValueId {
@@ -588,7 +592,10 @@ impl<'a> Arena<'a> {
 
     pub(crate) fn push_blob(&mut self, bytes: Cow<'a, [u8]>) -> u32 {
         // Marshal lengths are packed `i32`s; a larger payload would dump with a wrong length.
-        assert!(i32::try_from(bytes.len()).is_ok(), "payload longer than i32::MAX bytes");
+        assert!(
+            bytes.len() <= crate::wire::MAX_LEN,
+            "payload longer than i32::MAX bytes"
+        );
         let idx = self.blobs.len() as u32;
         self.blobs.push(bytes);
         idx
@@ -617,14 +624,13 @@ impl<'a> Arena<'a> {
         tail: Option<Cow<'a, [u8]>>,
     ) -> ValueId {
         let id = self.push_node(Node::float(value));
-        // The new node is the newest, so both tables stay sorted.
         if let Some(text) = text {
             let blob = self.push_blob(text);
-            self.float_texts.push((id, blob));
+            self.float_texts.insert(id, blob);
         }
         if let Some(tail) = tail {
             let blob = self.push_blob(tail);
-            self.float_tails.push((id, blob));
+            self.float_tails.insert(id, blob);
         }
         id
     }
@@ -704,7 +710,7 @@ impl<'a> Arena<'a> {
         self.symbols.push(bytes);
         self.sym_encodings.push(encoding);
         if let Some(blob) = custom {
-            self.sym_custom.push((id, blob));
+            self.sym_custom.insert(id, blob);
         }
         self.sym_indexed = self.symbols.len();
         id
@@ -734,32 +740,21 @@ impl<'a> Arena<'a> {
         self.sym_indexed = 0;
     }
 
-    /// Takes every `extend` off `id`.
-    pub(crate) fn remove_extensions(&mut self, id: ValueId) {
-        self.extensions.retain(|e| e.0 != id);
-        self.nodes[id as usize].flags = self.nodes[id as usize].flags.without(Flags::EXTENDED);
-    }
-
     /// Indexes symbols missing from the lookup table; `into_owned` leaves it empty, so read-only arenas never pay for it.
     fn sync_intern(&mut self) {
         // By blob index, so a long shared name is compared once.
         let mut shared = BTreeMap::new();
         for id in self.sym_indexed..self.symbols.len() {
-            let custom = self
-                .sym_custom
-                .binary_search_by_key(&(id as SymId), |&(sym, _)| sym)
-                .ok()
-                .map(|at| {
-                    let own = self.sym_custom[at].1;
-                    *shared.entry(own).or_insert_with(|| {
-                        let name: &[u8] = &self.blobs[own as usize];
-                        if let Some(&blob) = self.encoding_blobs.get(name) {
-                            return blob;
-                        }
-                        self.encoding_blobs.insert(self.blobs[own as usize].clone(), own);
-                        own
-                    })
-                });
+            let custom = self.sym_custom.get(&(id as SymId)).map(|&own| {
+                *shared.entry(own).or_insert_with(|| {
+                    let name: &[u8] = &self.blobs[own as usize];
+                    if let Some(&blob) = self.encoding_blobs.get(name) {
+                        return blob;
+                    }
+                    self.encoding_blobs.insert(self.blobs[own as usize].clone(), own);
+                    own
+                })
+            });
             let key = (self.symbols[id].clone(), self.sym_encodings[id], custom);
             self.sym_intern.entry(key).or_insert(id as SymId);
         }
@@ -780,21 +775,6 @@ impl<'a> Arena<'a> {
 
     pub(crate) fn add_extension(&mut self, id: ValueId, module: SymId) {
         self.extensions.push((id, module));
-    }
-
-    pub(crate) fn add_custom_encoding(&mut self, id: ValueId, blob: u32) {
-        self.custom_encodings.push((id, blob));
-    }
-
-    pub(crate) fn replace_custom_encoding(&mut self, id: ValueId, blob: Option<u32>) {
-        if let Some(pos) = self.custom_encodings.iter().rposition(|&(target, _)| target == id) {
-            match blob {
-                Some(b) => self.custom_encodings[pos].1 = b,
-                None => {
-                    self.custom_encodings.swap_remove(pos);
-                }
-            }
-        }
     }
 
     /// Copies every borrowed payload, detaching the arena from the input's lifetime.
@@ -917,61 +897,52 @@ impl Arena<'_> {
     /// Gives float `id` the mantissa tail `tail`, or none. A tail given here is computed, so it goes with the 17-digit
     /// text: any text kept from before is dropped.
     pub(crate) fn set_float_tail(&mut self, id: ValueId, tail: Option<Vec<u8>>) {
-        if let Ok(at) = self.float_texts.binary_search_by_key(&id, |&(float, _)| float) {
-            self.float_texts.remove(at);
-        }
-        let at = self.float_tails.binary_search_by_key(&id, |&(float, _)| float);
-        match (at, tail) {
-            (Ok(at), None) => {
-                self.float_tails.remove(at);
-            }
-            (Ok(at), Some(tail)) => {
-                let blob = self.push_blob(Cow::Owned(tail));
-                self.float_tails[at].1 = blob;
-            }
-            (Err(at), Some(tail)) => {
-                let blob = self.push_blob(Cow::Owned(tail));
-                self.float_tails.insert(at, (id, blob));
-            }
-            (Err(_), None) => {}
+        self.float_texts.remove(&id);
+        if let Some(tail) = tail {
+            let blob = self.push_blob(Cow::Owned(tail));
+            self.float_tails.insert(id, blob);
+        } else {
+            self.float_tails.remove(&id);
         }
     }
 
     /// The mantissa tail stored for float `id`, if it has one.
     fn float_tail(&self, id: ValueId) -> Option<&[u8]> {
-        let at = self.float_tails.binary_search_by_key(&id, |&(float, _)| float).ok()?;
-        Some(self.blob(self.float_tails[at].1))
+        self.float_tails.get(&id).map(|&blob| self.blob(blob))
     }
 
     /// The text kept for float `id`, if its own text had to be kept.
     fn float_text(&self, id: ValueId) -> Option<&[u8]> {
-        let at = self.float_texts.binary_search_by_key(&id, |&(float, _)| float).ok()?;
-        Some(self.blob(self.float_texts[at].1))
+        self.float_texts.get(&id).map(|&blob| self.blob(blob))
     }
 
     /// The text `dump` writes for float `id`, and the mantissa tail after it, if any; see
     /// [`Arena::set_mantissa_bytes`].
     pub(crate) fn float_dump(&self, id: ValueId) -> (Vec<u8>, Option<Cow<'_, [u8]>>) {
+        let mut text = Vec::with_capacity(32);
+        let tail = self.float_dump_into(id, &mut text);
+        (text, tail)
+    }
+
+    /// [`Arena::float_dump`], with the text appended to `out`, so that `dump` reuses one buffer for every float.
+    pub(crate) fn float_dump_into(&self, id: ValueId, out: &mut Vec<u8>) -> Option<Cow<'_, [u8]>> {
         let value = self.node(id).float_value();
+        let tail = match self.mantissa_bytes {
+            Some(false) => None,
+            Some(true) => crate::float::tail(value).map(Cow::Owned),
+            None => self.float_tail(id).map(Cow::Borrowed),
+        };
         // Ruby 1.9.2 and earlier write 17 digits; a tail only comes with those, so it also selects them.
-        let versioned = self.version.unwrap_or_default() <= RubyVersion::V1_9_2;
-        match self.mantissa_bytes {
-            Some(false) => (crate::float::text(value, versioned), None),
-            Some(true) => crate::float::tail(value).map_or_else(
-                || (crate::float::text(value, versioned), None),
-                |tail| (crate::float::text(value, true), Some(Cow::Owned(tail))),
-            ),
-            None => self.float_tail(id).map_or_else(
-                || (crate::float::text(value, versioned), None),
-                |tail| {
-                    // The text is the one the tail came with: its own if it was kept, else the 17 digits it reads with.
-                    let text = self
-                        .float_text(id)
-                        .map_or_else(|| crate::float::text(value, true), <[u8]>::to_vec);
-                    (text, Some(Cow::Borrowed(tail)))
-                },
-            ),
+        let seventeen = tail.is_some() || self.version.unwrap_or_default() <= RubyVersion::V1_9_2;
+        // A tail loaded with its text keeps it; otherwise the text is the 17 digits the tail reads with.
+        match self
+            .float_text(id)
+            .filter(|_| self.mantissa_bytes.is_none() && tail.is_some())
+        {
+            Some(text) => out.extend_from_slice(text),
+            None => crate::float::text_into(value, seventeen, out),
         }
+        tail
     }
 
     /// How `dump` writes the mantissa tails Ruby 1.9.2 and earlier append to a float's text. `None` (the default)
@@ -1043,7 +1014,7 @@ impl Arena<'_> {
         let (id, custom) = self.resolve_encoding_name(encoding_name);
         let value = self.push_str_node(bytes, id);
         if let Some(blob) = custom {
-            self.add_custom_encoding(value, blob);
+            self.custom_encodings.insert(value, blob);
         }
         value
     }
@@ -1060,20 +1031,40 @@ impl Arena<'_> {
         self.push_node(node)
     }
 
-    /// A symbol with a known encoding id (`ENCODING_ASCII_8BIT` = untagged). `None` if the id is not in the fixed table.
-    pub fn push_symbol_with_encoding(&mut self, bytes: Vec<u8>, encoding_id: u8) -> Option<ValueId> {
-        crate::encoding::encoding_name(encoding_id)?;
-        let sym = self.intern_symbol_tagged(Cow::Owned(bytes), encoding_id, None);
+    /// Whether the builder's Ruby can load a symbol of `bytes` tagged `encoding` (with its name in blob `custom` for
+    /// `ENCODING_CUSTOM`): from 1.9 on, the bytes must be characters of the encoding.
+    fn takes_tag(&self, bytes: &[u8], encoding: u8, custom: Option<u32>) -> bool {
+        let Some(version) = self.version.filter(|version| !version.is_1_8()) else {
+            return true;
+        };
+        let name = custom.map_or_else(
+            || crate::encoding::encoding_name(encoding).unwrap_or_default(),
+            |blob| self.blob(blob),
+        );
+        !name.contains(&0) && crate::encoding::takes_symbol(version, bytes, name)
+    }
+
+    fn push_tagged_symbol(&mut self, bytes: Vec<u8>, encoding: u8, custom: Option<u32>) -> Option<ValueId> {
+        if !self.takes_tag(&bytes, encoding, custom) {
+            return None;
+        }
+        let sym = self.intern_symbol_tagged(Cow::Owned(bytes), encoding, custom);
         self.wrap_for_version(sym);
         Some(self.push_symbol_node(sym))
     }
 
-    /// A symbol tagged with an encoding name; resolved as in [`Arena::push_str_with_encoding_name`].
-    pub fn push_symbol_with_encoding_name(&mut self, bytes: Vec<u8>, encoding_name: &[u8]) -> ValueId {
+    /// A symbol with a known encoding id (`ENCODING_ASCII_8BIT` = untagged). `None` if the id is not in the fixed table,
+    /// or the builder's Ruby cannot load `bytes` in that encoding.
+    pub fn push_symbol_with_encoding(&mut self, bytes: Vec<u8>, encoding_id: u8) -> Option<ValueId> {
+        crate::encoding::encoding_name(encoding_id)?;
+        self.push_tagged_symbol(bytes, encoding_id, None)
+    }
+
+    /// A symbol tagged with an encoding name; resolved as in [`Arena::push_str_with_encoding_name`]. `None` if the
+    /// builder's Ruby cannot load `bytes` in that encoding.
+    pub fn push_symbol_with_encoding_name(&mut self, bytes: Vec<u8>, encoding_name: &[u8]) -> Option<ValueId> {
         let (id, custom) = self.resolve_encoding_name(encoding_name);
-        let sym = self.intern_symbol_tagged(Cow::Owned(bytes), id, custom);
-        self.wrap_for_version(sym);
-        self.push_symbol_node(sym)
+        self.push_tagged_symbol(bytes, id, custom)
     }
 
     /// The id of an encoding name, and the blob holding the name if it is not in the fixed table.
@@ -1103,7 +1094,7 @@ impl Arena<'_> {
         node.b = u32::from(options) | (u32::from(id) << 8);
         let value = self.push_node(node);
         if let Some(blob) = custom {
-            self.add_custom_encoding(value, blob);
+            self.custom_encodings.insert(value, blob);
         }
         value
     }
@@ -1130,22 +1121,46 @@ impl Arena<'_> {
 
     /// `None` if any id is not a node of this arena.
     pub fn push_hash(&mut self, pairs: &[(ValueId, ValueId)], default: Option<ValueId>) -> Option<ValueId> {
-        let valid = pairs.iter().all(|&(k, v)| self.contains(k) && self.contains(v))
+        self.push_hash_from(pairs.iter().copied(), pairs.len(), default)
+    }
+
+    /// [`Self::push_hash`] for keys and values held in two arrays. `None` if their lengths differ or any id is not a
+    /// node of this arena.
+    pub fn push_hash_columns(
+        &mut self,
+        keys: &[ValueId],
+        values: &[ValueId],
+        default: Option<ValueId>,
+    ) -> Option<ValueId> {
+        if keys.len() != values.len() {
+            return None;
+        }
+        self.push_hash_from(keys.iter().copied().zip(values.iter().copied()), keys.len(), default)
+    }
+
+    /// `pairs` yields `len` pairs, twice over (once to check, once to store).
+    fn push_hash_from(
+        &mut self,
+        pairs: impl Iterator<Item = (ValueId, ValueId)> + Clone,
+        len: usize,
+        default: Option<ValueId>,
+    ) -> Option<ValueId> {
+        let valid = pairs.clone().all(|(k, v)| self.contains(k) && self.contains(v))
             && default.is_none_or(|id| self.contains(id));
         if !valid {
             return None;
         }
         let extra = usize::from(default.is_some());
-        let start = self.reserve_children(pairs.len() * 2 + extra);
-        for (i, &(k, v)) in pairs.iter().enumerate() {
+        let start = self.reserve_children(len * 2 + extra);
+        for (i, (k, v)) in pairs.enumerate() {
             self.children[start as usize + i * 2] = k;
             self.children[start as usize + i * 2 + 1] = v;
         }
         let mut node = Node::new(Kind::Hash);
         node.a = start;
-        node.b = pairs.len() as u32;
+        node.b = len as u32;
         if let Some(default) = default {
-            self.children[start as usize + pairs.len() * 2] = default;
+            self.children[start as usize + len * 2] = default;
             node.flags = node.flags.with(Flags::HAS_DEFAULT);
         }
         Some(self.push_node(node))
@@ -1159,6 +1174,16 @@ impl Arena<'_> {
     fn push_members(&mut self, kind: Kind, class: Vec<u8>, members: &[(Vec<u8>, ValueId)]) -> Option<ValueId> {
         if class.is_empty() || !members.iter().all(|&(_, id)| self.contains(id)) {
             return None;
+        }
+        // An object's members are instance variables; a struct's are not.
+        if let (Kind::Object, Some(version)) = (kind, self.version) {
+            let node = Node::new(kind);
+            if members
+                .iter()
+                .any(|(name, id)| self.ivar_refusal_on(version, &node, name, *id).is_some())
+            {
+                return None;
+            }
         }
         let class_sym = self.intern_symbol(Cow::Owned(class));
         let start = self.reserve_members(members.len());
@@ -1468,6 +1493,9 @@ impl Arena<'_> {
             return false;
         }
         self.nodes[id as usize].flags = self.nodes[id as usize].flags.with(Flags::EXTENDED);
+        // shortcut: a sorted `Vec` insert shifts the tail, so adding to ids in descending order (or to early values of
+        // a big loaded arena) is quadratic. Measured on a 1.4M-node load with 110k such entries, 50k edits take 0.3-0.4 s;
+        // a map would save that. No real input has that many (ordinary object ivars don't use this table), so it stays.
         let at = self.extensions.partition_point(|e| e.0 <= id);
         self.extensions.insert(at, (id, sym));
         true
@@ -1571,6 +1599,8 @@ impl Arena<'_> {
                 return;
             }
         }
+        // shortcut: quadratic for descending targets, like `push_extension_sym`; no real input gives a measurable gain
+        // from a map.
         let at = self.extra_ivars.partition_point(|e| e.0 <= target);
         self.extra_ivars.insert(at, (target, sym, value));
     }
@@ -1579,6 +1609,19 @@ impl Arena<'_> {
     fn child_slot(&self, id: ValueId, kind: Kind, stride: usize, index: usize) -> Option<usize> {
         let node = self.nodes.get(self.resolve(id) as usize)?;
         (node.kind == kind && index < node.b as usize).then(|| node.a as usize + index * stride)
+    }
+
+    /// Pushes the value `make` builds and points `children[slot]` at it, returning the id it replaced. The slot is
+    /// checked by the caller first, so a bad one pushes nothing.
+    fn swap_child(&mut self, slot: usize, make: impl FnOnce(&mut Self) -> ValueId) -> ValueId {
+        let new_value = make(self);
+        core::mem::replace(&mut self.children[slot], new_value)
+    }
+
+    /// [`Arena::swap_child`] for `members[idx]`'s value.
+    fn swap_member(&mut self, idx: usize, make: impl FnOnce(&mut Self) -> ValueId) -> ValueId {
+        let new_value = make(self);
+        core::mem::replace(&mut self.members[idx].1, new_value)
     }
 
     /// Repoints `id`'s array element `index` at `new_value`, returning the id it replaced. `None` if not an
@@ -1595,40 +1638,35 @@ impl Arena<'_> {
     /// `index` of `id` to reference it. See [`Arena::set_array_value`].
     pub fn set_array_string(&mut self, id: ValueId, index: usize, text: alloc::string::String) -> Option<ValueId> {
         let slot = self.child_slot(id, Kind::Array, 1, index)?;
-        let new_value = self.push_string(text);
-        Some(core::mem::replace(&mut self.children[slot], new_value))
+        Some(self.swap_child(slot, |arena| arena.push_string(text)))
     }
 
     /// Pushes `bytes` as fresh untagged bytes and overwrites array element
     /// `index` of `id` to reference it. See [`Arena::set_array_value`].
     pub fn set_array_bytes(&mut self, id: ValueId, index: usize, bytes: Vec<u8>) -> Option<ValueId> {
         let slot = self.child_slot(id, Kind::Array, 1, index)?;
-        let new_value = self.push_bytes(bytes);
-        Some(core::mem::replace(&mut self.children[slot], new_value))
+        Some(self.swap_child(slot, |arena| arena.push_bytes(bytes)))
     }
 
     /// Pushes `bytes` as a fresh symbol and overwrites array element `index`
     /// of `id` to reference it. See [`Arena::set_array_value`].
     pub fn set_array_symbol(&mut self, id: ValueId, index: usize, bytes: Vec<u8>) -> Option<ValueId> {
         let slot = self.child_slot(id, Kind::Array, 1, index)?;
-        let new_value = self.push_symbol(bytes);
-        Some(core::mem::replace(&mut self.children[slot], new_value))
+        Some(self.swap_child(slot, |arena| arena.push_symbol(bytes)))
     }
 
     /// Pushes `value` as a fresh fixnum and overwrites array element `index`
     /// of `id` to reference it. See [`Arena::set_array_value`].
     pub fn set_array_fixnum(&mut self, id: ValueId, index: usize, value: i32) -> Option<ValueId> {
         let slot = self.child_slot(id, Kind::Array, 1, index)?;
-        let new_value = self.push_fixnum(value);
-        Some(core::mem::replace(&mut self.children[slot], new_value))
+        Some(self.swap_child(slot, |arena| arena.push_fixnum(value)))
     }
 
     /// Pushes `value` as a fresh bool and overwrites array element `index`
     /// of `id` to reference it. See [`Arena::set_array_value`].
     pub fn set_array_bool(&mut self, id: ValueId, index: usize, value: bool) -> Option<ValueId> {
         let slot = self.child_slot(id, Kind::Array, 1, index)?;
-        let new_value = self.push_bool(value);
-        Some(core::mem::replace(&mut self.children[slot], new_value))
+        Some(self.swap_child(slot, |arena| arena.push_bool(value)))
     }
 
     /// Repoints `id`'s hash entry `index` key at `new_key`, returning the id it replaced. `None` if not a `Hash`
@@ -1689,40 +1727,35 @@ impl Arena<'_> {
     /// member to reference it. See [`Arena::set_member_value`].
     pub fn set_member_string(&mut self, id: ValueId, name: &[u8], text: alloc::string::String) -> Option<ValueId> {
         let idx = self.member_index(id, name)?;
-        let new_value = self.push_string(text);
-        Some(core::mem::replace(&mut self.members[idx].1, new_value))
+        Some(self.swap_member(idx, |arena| arena.push_string(text)))
     }
 
     /// Pushes `bytes` as fresh untagged bytes and overwrites `id`'s `name`
     /// member to reference it. See [`Arena::set_member_value`].
     pub fn set_member_bytes(&mut self, id: ValueId, name: &[u8], bytes: Vec<u8>) -> Option<ValueId> {
         let idx = self.member_index(id, name)?;
-        let new_value = self.push_bytes(bytes);
-        Some(core::mem::replace(&mut self.members[idx].1, new_value))
+        Some(self.swap_member(idx, |arena| arena.push_bytes(bytes)))
     }
 
     /// Pushes `bytes` as a fresh symbol and overwrites `id`'s `name` member
     /// to reference it. See [`Arena::set_member_value`].
     pub fn set_member_symbol(&mut self, id: ValueId, name: &[u8], bytes: Vec<u8>) -> Option<ValueId> {
         let idx = self.member_index(id, name)?;
-        let new_value = self.push_symbol(bytes);
-        Some(core::mem::replace(&mut self.members[idx].1, new_value))
+        Some(self.swap_member(idx, |arena| arena.push_symbol(bytes)))
     }
 
     /// Pushes `value` as a fresh fixnum and overwrites `id`'s `name` member
     /// to reference it. See [`Arena::set_member_value`].
     pub fn set_member_fixnum(&mut self, id: ValueId, name: &[u8], value: i32) -> Option<ValueId> {
         let idx = self.member_index(id, name)?;
-        let new_value = self.push_fixnum(value);
-        Some(core::mem::replace(&mut self.members[idx].1, new_value))
+        Some(self.swap_member(idx, |arena| arena.push_fixnum(value)))
     }
 
     /// Pushes `value` as a fresh bool and overwrites `id`'s `name` member to
     /// reference it. See [`Arena::set_member_value`].
     pub fn set_member_bool(&mut self, id: ValueId, name: &[u8], value: bool) -> Option<ValueId> {
         let idx = self.member_index(id, name)?;
-        let new_value = self.push_bool(value);
-        Some(core::mem::replace(&mut self.members[idx].1, new_value))
+        Some(self.swap_member(idx, |arena| arena.push_bool(value)))
     }
 
     /// Overwrites `id`'s bytes in place, so every reference to it sees the new content. `None` unless `id` is `Kind::Bytes`.
@@ -1756,13 +1789,15 @@ impl Arena<'_> {
     }
 
     /// Re-tags a string, regexp or symbol without touching its bytes (like Ruby's `force_encoding`; never checked).
-    /// `false` for other kinds or an id outside the fixed table; see [`Arena::set_encoding_name`] for names.
+    /// `false` for other kinds, an id outside the fixed table, or a symbol the builder's Ruby cannot load in that
+    /// encoding; see [`Arena::set_encoding_name`] for names.
     pub fn set_encoding(&mut self, id: ValueId, encoding_id: u8) -> bool {
         crate::encoding::encoding_name(encoding_id).is_some() && self.retag(id, encoding_id, None)
     }
 
     /// [`Arena::set_encoding`] for an encoding known by its name (e.g. `b"Shift_JIS"`); a name outside the fixed
-    /// table is kept as it is. `false` if `encoding_name` is empty or `id` cannot carry one.
+    /// table is kept as it is. `false` if `encoding_name` is empty or `id` cannot carry one, as in
+    /// [`Arena::set_encoding`].
     pub fn set_encoding_name(&mut self, id: ValueId, encoding_name: &[u8]) -> bool {
         if encoding_name.is_empty()
             || !self
@@ -1794,6 +1829,9 @@ impl Arena<'_> {
             }
             Kind::Regexp => updated.b = (node.b & 0xFF) | (u32::from(encoding_id) << 8),
             Kind::Symbol => {
+                if !self.takes_tag(self.symbol_bytes(node.a), encoding_id, custom) {
+                    return false;
+                }
                 let bytes = Cow::Owned(self.symbol_bytes(node.a).to_vec());
                 updated.a = self.intern_symbol_tagged(bytes, encoding_id, custom);
                 self.wrap_for_version(updated.a);
@@ -1803,12 +1841,10 @@ impl Arena<'_> {
             _ => return false,
         }
         self.nodes[id as usize] = updated;
-        if let Ok(at) = self.custom_encodings.binary_search_by_key(&id, |&(target, _)| target) {
-            self.custom_encodings.remove(at);
-        }
         if let Some(blob) = custom {
-            let at = self.custom_encodings.partition_point(|&(target, _)| target < id);
-            self.custom_encodings.insert(at, (id, blob));
+            self.custom_encodings.insert(id, blob);
+        } else {
+            self.custom_encodings.remove(&id);
         }
         true
     }

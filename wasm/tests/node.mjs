@@ -16,7 +16,7 @@ writer.writeFixnum(7);
 assert.throws(() => writer.writeArrayHeader(0x80000000));
 const bytes = writer.finish();
 const reader = new TokenReader(bytes);
-assert.equal(reader.next().kind, "array");
+assert.equal(reader.next().type, "array");
 assert.equal(reader.next().value, 7);
 assert.throws(() => reader.next(), (err) => err.code === "unexpected_eof");
 assert.throws(() => reader.next(), (err) => err.code === "unexpected_eof");

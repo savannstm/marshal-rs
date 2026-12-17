@@ -22,7 +22,7 @@ See the [examples](examples/README.md) and [tests](tests/README.md) for commands
 
 ### Edit a Ruby value
 
-`load` returns a tagged object for a Ruby array. Edit its `__value` and pass the object to `dump` for a new byte array. Failures throw a `MarshalError` with a machine-readable `code` and an `offset` when available.
+`load` returns a tagged object for a Ruby array. Edit its `__value` and pass the object to `dump` for a new byte array. Failures throw a `MarshalError` with a machine-readable `code` and an `offset` when available. `load` throws `unserializable` for a valid stream that has no JS form: an object that refers back to itself, nesting over 256 levels, or a document that shared values expand far beyond the stream. Read such files with `TokenReader`.
 
 ### Build and convert objects
 

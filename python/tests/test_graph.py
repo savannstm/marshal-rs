@@ -123,6 +123,7 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(big.as_bignum_bytes(), (True, b"\x01\x02"))
         self.assertEqual(big.as_bigint_decimal(), "-513")
         self.assertEqual(m.le_bytes_to_decimal(*m.decimal_to_le_bytes("-513")), "-513")
+        self.assertIsNone(m.le_bytes_to_decimal(False, b"\x01" * (m.MAX_CONVERTIBLE_BYTES + 1)))
         self.assertEqual(big.take_bignum_magnitude(), b"\x01\x02")
         self.assertEqual(big.as_i64(), 0)
         self.assertTrue(math.isnan(a.push_f64(math.nan).as_f64()))
@@ -236,3 +237,44 @@ for end in range(100):
         a = m.load(b"\x04\x08[\x06T")
         with ThreadPoolExecutor(4) as executor:
             self.assertEqual(list(executor.map(m.dump, [a] * 50)), [b"\x04\x08[\x06T"] * 50)
+
+    def test_builders_take_any_iterable(self):
+        a = m.Arena()
+        x, y = a.push_fixnum(1), a.push_fixnum(2)
+        array = a.push_array(iter([x, y]))
+        self.assertEqual(a.push_array(array.array()).at(1), y)
+        table = a.push_hash({x: y}.items())
+        self.assertEqual(a.push_hash(table.entries()).entry_at(0), (x, y))
+        record = a.push_object(b"O", ((name, value) for name, value in [(b"@a", x)]))
+        self.assertEqual(a.push_struct(b"S", record.members()).member_at(0), (b"@a", x))
+        with self.assertRaises(TypeError):
+            a.push_array(iter([1]))
+
+    def test_lookup_edges(self):
+        a = m.Arena()
+        hit = a.push_string("hit")
+
+        def table(key):
+            return a.push_hash([(key, hit)])
+
+        self.assertEqual(table(a.push_f64(0.0)).lookup(a.push_f64(-0.0)), hit)
+        self.assertEqual(table(a.push_f64(float("nan"))).lookup(a.push_f64(float("nan"))), hit)
+        for edge in (2**63 - 1, -(2**63), 2**63, -(2**63) - 1):
+            self.assertEqual(table(a.push_int(edge)).lookup(a.push_int(edge)), hit)
+            self.assertIsNone(table(a.push_int(edge)).lookup(a.push_int(edge + 1)))
+
+        def nested(depth):
+            value = a.push_nil()
+            for _ in range(depth):
+                value = a.push_array([value])
+            return value
+
+        self.assertEqual(table(nested(m.MAX_EQ_DEPTH)).lookup(nested(m.MAX_EQ_DEPTH)), hit)
+        self.assertIsNone(table(nested(m.MAX_EQ_DEPTH + 1)).lookup(nested(m.MAX_EQ_DEPTH + 1)))
+
+        def cycle():
+            value = a.push_array([a.push_nil()])
+            value.set_array_value(0, value)
+            return value
+
+        self.assertIsNone(table(cycle()).lookup(cycle()))

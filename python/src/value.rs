@@ -40,6 +40,16 @@ impl Value {
         }
         Ok(self.id)
     }
+    /// Runs a slot edit that returns the id it replaced, and wraps that id.
+    fn edit(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        change: impl FnOnce(&mut marshal_rs::Arena<'static>) -> Option<u32>,
+    ) -> PyResult<Self> {
+        let id = change(&mut self.arena.try_borrow_mut(py)?.0).ok_or_else(|| invalid(name))?;
+        Ok(Self::new(self.arena.bind(py), id))
+    }
     fn child(&self, py: Python<'_>, v: ValueRef<'_, '_>) -> Self {
         Self::new(self.arena.bind(py), v.id())
     }
@@ -59,6 +69,7 @@ impl Value {
         self.arena.as_ptr() as usize ^ self.id as usize
     }
 
+    #[allow(clippy::unused_self)]
     const fn __bool__(&self) -> bool {
         true
     }
@@ -292,6 +303,7 @@ impl Value {
 
     fn set_user_class(&self, py: Python<'_>, class_: &[u8]) -> PyResult<()> {
         require(
+            "set_user_class",
             self.arena
                 .try_borrow_mut(py)?
                 .0
@@ -299,13 +311,20 @@ impl Value {
         )
     }
     fn set_compare_by_identity(&self, py: Python<'_>) -> PyResult<()> {
-        require(self.arena.try_borrow_mut(py)?.0.set_compare_by_identity(self.id))
+        require(
+            "set_compare_by_identity",
+            self.arena.try_borrow_mut(py)?.0.set_compare_by_identity(self.id),
+        )
     }
     fn clear_user_class(&self, py: Python<'_>) -> PyResult<()> {
-        require(self.arena.try_borrow_mut(py)?.0.clear_user_class(self.id))
+        require(
+            "clear_user_class",
+            self.arena.try_borrow_mut(py)?.0.clear_user_class(self.id),
+        )
     }
     fn set_user_defined(&self, py: Python<'_>, class_: &[u8]) -> PyResult<()> {
         require(
+            "set_user_defined",
             self.arena
                 .try_borrow_mut(py)?
                 .0
@@ -314,6 +333,7 @@ impl Value {
     }
     fn push_extension(&self, py: Python<'_>, module: &[u8]) -> PyResult<()> {
         require(
+            "push_extension",
             self.arena
                 .try_borrow_mut(py)?
                 .0
@@ -321,17 +341,24 @@ impl Value {
         )
     }
     fn push_extra_ivar(&self, py: Python<'_>, name: &[u8], value: &Self) -> PyResult<()> {
-        require(self.arena.try_borrow_mut(py)?.0.push_extra_ivar(
-            self.id,
-            checked(name)?,
-            value.in_arena(self.arena.bind(py))?,
-        ))
+        require(
+            "push_extra_ivar",
+            self.arena.try_borrow_mut(py)?.0.push_extra_ivar(
+                self.id,
+                checked(name)?,
+                value.in_arena(self.arena.bind(py))?,
+            ),
+        )
     }
     fn set_encoding(&self, py: Python<'_>, encoding_id: u8) -> PyResult<()> {
-        require(self.arena.try_borrow_mut(py)?.0.set_encoding(self.id, encoding_id))
+        require(
+            "set_encoding",
+            self.arena.try_borrow_mut(py)?.0.set_encoding(self.id, encoding_id),
+        )
     }
     fn set_encoding_name(&self, py: Python<'_>, name: &[u8]) -> PyResult<()> {
         require(
+            "set_encoding_name",
             self.arena
                 .try_borrow_mut(py)?
                 .0
@@ -344,14 +371,14 @@ impl Value {
             .try_borrow_mut(py)?
             .0
             .set_fixnum_value(self.id, value)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("set_fixnum"))
     }
     fn set_bytes_content(&self, py: Python<'_>, data: &[u8]) -> PyResult<u32> {
         self.arena
             .try_borrow_mut(py)?
             .0
             .set_bytes_content(self.id, checked(data)?.to_vec())
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("set_bytes_content"))
     }
     fn set_string_text(&self, py: Python<'_>, text: String) -> PyResult<u32> {
         checked(text.as_bytes())?;
@@ -359,42 +386,42 @@ impl Value {
             .try_borrow_mut(py)?
             .0
             .set_string_text(self.id, text)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("set_string_text"))
     }
     fn set_str_content(&self, py: Python<'_>, data: &[u8]) -> PyResult<u32> {
         self.arena
             .try_borrow_mut(py)?
             .0
             .set_str_content(self.id, checked(data)?.to_vec())
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("set_str_content"))
     }
     fn set_str_with_encoding(&self, py: Python<'_>, data: &[u8], encoding_id: u8) -> PyResult<u32> {
         self.arena
             .try_borrow_mut(py)?
             .0
             .set_str_with_encoding(self.id, checked(data)?.to_vec(), encoding_id)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("set_str_with_encoding"))
     }
     fn take_bytes_content(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
         self.arena
             .try_borrow_mut(py)?
             .0
             .take_bytes_content(self.id)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("take_bytes_content"))
     }
     fn take_bignum_magnitude(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
         self.arena
             .try_borrow_mut(py)?
             .0
             .take_bignum_magnitude(self.id)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("take_bignum_magnitude"))
     }
     fn take_regexp_source(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
         self.arena
             .try_borrow_mut(py)?
             .0
             .take_regexp_source(self.id)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("take_regexp_source"))
     }
     /// Return the path and replace the node with nil.
     fn take_class_path(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
@@ -402,7 +429,7 @@ impl Value {
             .try_borrow_mut(py)?
             .0
             .take_class_path(self.id)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("take_class_path"))
     }
     /// Return the path and replace the node with nil.
     fn take_module_path(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
@@ -410,144 +437,69 @@ impl Value {
             .try_borrow_mut(py)?
             .0
             .take_module_path(self.id)
-            .ok_or_else(invalid)
+            .ok_or_else(|| invalid("take_module_path"))
     }
     fn set_array_value(&self, py: Python<'_>, index: usize, value: &Self) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_array_value(self.id, index, value.in_arena(self.arena.bind(py))?)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let value = value.in_arena(self.arena.bind(py))?;
+        self.edit(py, "set_array_value", |g| g.set_array_value(self.id, index, value))
     }
     fn set_array_string(&self, py: Python<'_>, index: usize, value: String) -> PyResult<Self> {
         checked(value.as_bytes())?;
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_array_string(self.id, index, value)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        self.edit(py, "set_array_string", |g| g.set_array_string(self.id, index, value))
     }
     fn set_array_bytes(&self, py: Python<'_>, index: usize, value: &[u8]) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_array_bytes(self.id, index, checked(value)?.to_vec())
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let value = checked(value)?.to_vec();
+        self.edit(py, "set_array_bytes", |g| g.set_array_bytes(self.id, index, value))
     }
     fn set_array_symbol(&self, py: Python<'_>, index: usize, value: &[u8]) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_array_symbol(self.id, index, checked(value)?.to_vec())
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let value = checked(value)?.to_vec();
+        self.edit(py, "set_array_symbol", |g| g.set_array_symbol(self.id, index, value))
     }
     fn set_array_fixnum(&self, py: Python<'_>, index: usize, value: i32) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_array_fixnum(self.id, index, value)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        self.edit(py, "set_array_fixnum", |g| g.set_array_fixnum(self.id, index, value))
     }
     fn set_array_bool(&self, py: Python<'_>, index: usize, value: bool) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_array_bool(self.id, index, value)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        self.edit(py, "set_array_bool", |g| g.set_array_bool(self.id, index, value))
     }
     fn set_member_value(&self, py: Python<'_>, name: &[u8], value: &Self) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_member_value(self.id, checked(name)?, value.in_arena(self.arena.bind(py))?)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let name = checked(name)?;
+        let value = value.in_arena(self.arena.bind(py))?;
+        self.edit(py, "set_member_value", |g| g.set_member_value(self.id, name, value))
     }
     fn set_member_string(&self, py: Python<'_>, name: &[u8], value: String) -> PyResult<Self> {
+        let name = checked(name)?;
         checked(value.as_bytes())?;
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_member_string(self.id, checked(name)?, value)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        self.edit(py, "set_member_string", |g| g.set_member_string(self.id, name, value))
     }
     fn set_member_bytes(&self, py: Python<'_>, name: &[u8], value: &[u8]) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_member_bytes(self.id, checked(name)?, checked(value)?.to_vec())
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let name = checked(name)?;
+        let value = checked(value)?.to_vec();
+        self.edit(py, "set_member_bytes", |g| g.set_member_bytes(self.id, name, value))
     }
     fn set_member_symbol(&self, py: Python<'_>, name: &[u8], value: &[u8]) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_member_symbol(self.id, checked(name)?, checked(value)?.to_vec())
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let name = checked(name)?;
+        let value = checked(value)?.to_vec();
+        self.edit(py, "set_member_symbol", |g| g.set_member_symbol(self.id, name, value))
     }
     fn set_member_fixnum(&self, py: Python<'_>, name: &[u8], value: i32) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_member_fixnum(self.id, checked(name)?, value)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let name = checked(name)?;
+        self.edit(py, "set_member_fixnum", |g| g.set_member_fixnum(self.id, name, value))
     }
     fn set_member_bool(&self, py: Python<'_>, name: &[u8], value: bool) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_member_bool(self.id, checked(name)?, value)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let name = checked(name)?;
+        self.edit(py, "set_member_bool", |g| g.set_member_bool(self.id, name, value))
     }
     fn set_hash_key(&self, py: Python<'_>, index: usize, value: &Self) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_hash_key(self.id, index, value.in_arena(self.arena.bind(py))?)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let value = value.in_arena(self.arena.bind(py))?;
+        self.edit(py, "set_hash_key", |g| g.set_hash_key(self.id, index, value))
     }
     fn set_hash_value(&self, py: Python<'_>, index: usize, value: &Self) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_hash_value(self.id, index, value.in_arena(self.arena.bind(py))?)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let value = value.in_arena(self.arena.bind(py))?;
+        self.edit(py, "set_hash_value", |g| g.set_hash_value(self.id, index, value))
     }
     fn set_hash_default(&self, py: Python<'_>, value: &Self) -> PyResult<Self> {
-        let id = self
-            .arena
-            .try_borrow_mut(py)?
-            .0
-            .set_hash_default(self.id, value.in_arena(self.arena.bind(py))?)
-            .ok_or_else(invalid)?;
-        Ok(Self::new(self.arena.bind(py), id))
+        let value = value.in_arena(self.arena.bind(py))?;
+        self.edit(py, "set_hash_default", |g| g.set_hash_default(self.id, value))
     }
 }
 

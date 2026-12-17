@@ -1,41 +1,76 @@
-## 5.2.0 [Unreleased]
+## 6.0.0 [Unreleased]
+
+### Breaking
+
+- `Arena::push_symbol_with_encoding_name` returns `Option<ValueId>`.
 
 ### Added
 
-- Added Python bindings.
 - Added reader checkpoints to the Rust API.
 - Added arena symbol and blob counts to the Rust API.
 - Added `dump::dump_into` to the Rust API.
 - Added `ReaderState` accessors to the Rust API.
+- Added `wire::MAX_LEN`, the largest length a stream can hold.
+- Added `ResumableReader`, `RubyVersion::{ALL, name, from_name}` and `Arena::push_hash_columns` to the Rust API.
 
 ### Changed
 
 - `Writer` avoids quadratic copying on partial sink writes.
+- `load` no longer takes quadratic time on a string that renames a custom encoding many times, nor `Arena::convert_to` on large arenas.
+- `serde` envelopes now write a bignum over `MAX_CONVERTIBLE_BYTES` as a sign byte and its magnitude in binary, instead of failing.
+- Writing a float for Ruby 1.9.3 and later is up to 5x faster, and `dump` reuses one buffer for float text.
 
 ### Fixed
 
+- Reading a value inside a cycle of `marshal_dump`/`_dump_data` wrappers took time proportional to the number of wrappers in the arena; it now takes time proportional to the cycle.
+- `Reader::resume` now returns an error instead of panicking when its state does not fit the buffer.
 - Retagging a non-ASCII symbol to `ASCII-8BIT` on a Ruby 1.9 arena now wraps it in an empty `TYPE_IVAR` so Ruby 1.9 and `load_as` can read the dumped stream.
 - Deeply nested `__name` / `__encoding` name objects in `serde` envelopes could overflow the stack; bare name fields now accept only plain names or `{"__base64": ...}`.
 - Float mantissa bytes were not counted against the `serde` serialization byte budget, allowing repeated links to a large mantissa tail to expand past the limit.
 - `serde` deserialization now returns an error instead of panicking on byte payloads longer than `i32::MAX`.
 - `Value.custom_encoding()` now returns custom encodings on symbols.
+- Object links after a symbol with several encoding instance variables, or after an encoding set through a symbol link, now resolve to the right value.
+- `Arena::builder_for` now refuses object instance variables that the target Ruby cannot load.
+- `serde` envelopes with a second `__value` or `__members` key are now rejected.
+- Deserializing deeply nested `serde` envelopes uses less stack.
+- A versioned builder now refuses a symbol whose bytes are not valid in its encoding.
+- Ruby 1.9 `load_as` and builders accept `Big5-HKSCS`, `Big5-UAO` and `CP951` symbols that Ruby 1.9 accepts.
 
 ### C API
 
-- Callers must synchronize allocator registration and panic handler changes with library use.
 - Added a token reader to the C API (`mrs_reader_*`).
 - Added a token writer to the C API (`mrs_write_*`).
+- Added `mrs_write_class`, `mrs_write_module` and the tag writers to the C API.
+- The C library resizes buffers in place when it uses the system allocator.
+- Callers must synchronize allocator registration and panic handler changes with library use.
 - `mrs_set_allocator` accepts one callback pair in both builds.
 - `mrs_set_allocator` returns `false` for missing callbacks or repeat calls.
 - `mrs_set_panic_handler(NULL)` restores the default without `std`.
+- C API entry points validate stream headers before copying input buffers.
 - Fixed `items_arg` in the C API now bounds item counts against `isize::MAX / size_of::<T>()` to prevent undefined behavior on 32-bit targets.
 - Fixed C API entry points now reject `NULL` handles, `NULL` buffers with nonzero lengths, and lengths above `i32::MAX` instead of invoking undefined behavior.
-- C API entry points validate stream headers before copying input buffers.
 
 ### WASM
 
 - Added a `TokenReader` to the WASM bindings.
 - Added a `TokenWriter` to the WASM bindings.
+- Added `writeClass`, `writeModule` and the tag writers to `TokenWriter`.
+- `TokenWriter` methods that take bytes throw `length_overflow` over `i32::MAX` bytes.
+- `load` throws `unserializable`, not `invalid_envelope`, for a valid stream with no JS form (a value that refers back to itself, or nesting over 256 levels).
+- The TypeScript types accept base64 text as a regexp source.
+
+### Python
+
+- Added Python bindings.
+- `KIND_COUNT`, `TAG_BYTES` and `RUBY_VERSIONS` expose what the Python enums must match.
+- `le_bytes_to_decimal` returns `None` over `MAX_CONVERTIBLE_BYTES`.
+- A `Writer` sink must take all the bytes of a write.
+- `Reader` no longer takes `symbols=`.
+- Errors from invalid edits name the operation.
+- `load` and `load_many` keep the input `bytes` alive instead of copying every payload out of it.
+- A `Writer` sink gets each token in one `write` call, so a failed write leaves no half token.
+- `Reader` stays failed after a read error.
+- `Writer` leaves no partial token when a write does not fit.
 
 ## 5.1.1
 

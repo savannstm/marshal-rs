@@ -137,23 +137,46 @@ impl Set {
     }
 }
 
+/// What a generator's output depends on: the interpreter, its flags and the scripts.
+fn stamp_key(interpreter: &str, flags: &[&str]) -> Result<String, String> {
+    let banner = Command::new(interpreter)
+        .arg("-v")
+        .output()
+        .map_err(|error| format!("cannot run {interpreter}: {error}"))?;
+    let changed = fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.metadata().ok()?.modified().ok())
+        .max();
+    Ok(format!(
+        "{interpreter} {flags:?} {} {changed:?}",
+        String::from_utf8_lossy(&banner.stdout)
+    ))
+}
+
 fn run_generator(interpreter: &str, flags: &[&str], script: &str, dir: &Path) -> Result<Vec<Fixture>, String> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(script);
-    let output = Command::new(interpreter)
-        .args(flags)
-        .arg(&script)
-        .arg(dir)
-        .output()
-        .map_err(|error| format!("cannot run {interpreter}: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} failed with {interpreter}:\n{}{}",
-            script.display(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    // Under `panic-abort-tests` each test is its own process: one generates, the others reuse what it wrote.
+    let stamp = dir.with_extension("stamp");
+    let key = stamp_key(interpreter, flags)?;
+    if fs::read_to_string(&stamp).ok().as_ref() != Some(&key) {
+        let _ = fs::remove_file(&stamp);
+        let output = Command::new(interpreter)
+            .args(flags)
+            .arg(&script)
+            .arg(dir)
+            .output()
+            .map_err(|error| format!("cannot run {interpreter}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "{} failed with {interpreter}:\n{}{}",
+                script.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        fs::write(&stamp, key).map_err(|error| format!("cannot write {}: {error}", stamp.display()))?;
     }
     let manifest: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
     Ok(manifest["fixtures"]
@@ -272,8 +295,13 @@ fn sets() -> &'static [Set] {
     }
 }
 
+#[allow(clippy::incompatible_msrv)] // `File::lock` is 1.89, and the MSRV job builds no tests.
 fn write_sets() -> Result<Vec<Set>, String> {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ruby-fixtures");
+    fs::create_dir_all(&root).unwrap();
+    // Held until every set is written.
+    let lock = fs::File::create(root.join("lock")).unwrap();
+    lock.lock().unwrap();
     let mut sets = Vec::new();
 
     // Ruby 4 is the reference: the tests that name particular fixtures or compare changed values use its set.
@@ -354,9 +382,7 @@ fn report(problems: &[String]) {
     );
 }
 
-
 // Round trips
-
 
 /// Ruby 1.9 writes a binary (ASCII-8BIT) symbol with non-ASCII bytes inside an instance-variable wrapper that has no
 /// variables, and it cannot read such a symbol back. A Marshal round trip keeps the wrapper; the serde envelope and the
@@ -551,7 +577,18 @@ fn through_yaml(arena: &Arena<'_>) -> Result<Arena<'static>, String> {
 /// Marshal -> `Arena` -> serde -> `Arena` -> Marshal. A value that contains itself has no tree form, and shared
 /// values are copied (`ser.rs`), so those dumps have no object links; everything else must be the input, bit for bit.
 /// Whatever comes out has to load in Ruby and be the same data.
-fn serde_shape(shape_name: &str, shape: Shape) {
+fn serde_shape(shape_name: &'static str, shape: Shape) {
+    // A debug build needs more stack for the deepest fixtures than a Windows main thread has: see `MAX_NESTING`.
+    let handle = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || check_serde_shape(shape_name, shape))
+        .expect("spawn the test thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn check_serde_shape(shape_name: &str, shape: Shape) {
     let mut problems = Vec::new();
     // Streams this shape cannot express are not checked, and are printed (`--nocapture`) rather than dropped quietly.
     let mut skipped = Vec::new();
@@ -634,10 +671,9 @@ fn yaml_round_trips_and_ruby_loads_them() {
     serde_shape("yaml", through_yaml);
 }
 
-
 // What Ruby says is in the fixtures
 
-
+#[allow(clippy::too_many_lines)]
 fn check(value: ValueRef<'_, '_>, desc: &Value, at: &str) -> Result<(), String> {
     let kind = desc["t"].as_str().unwrap();
     let bad = |what: String| Err(format!("{at}: {what}"));
@@ -925,9 +961,7 @@ fn arenas_hold_exactly_what_ruby_wrote() {
     assert!(checked == 0 || checked > 100, "only {checked} fixtures were described");
 }
 
-
 // Floats
-
 
 /// Ruby 1.8 really does write floats this way: 17 digits, a NUL, and raw mantissa bytes.
 #[test]
@@ -1046,9 +1080,7 @@ fn synthetic_floats_in_an_array_keep_their_links() {
     }
 }
 
-
 // Names, and the rest of the API on real data
-
 
 /// Names that are not UTF-8 are carried as `{"__base64": ...}` instead of being rejected or replaced.
 #[test]
@@ -1113,6 +1145,7 @@ fn symbol_lookups_on_a_real_hash() {
 }
 
 #[test]
+#[allow(clippy::redundant_clone)]
 fn an_owned_arena_outlives_its_input_and_still_dumps() {
     for set in sets() {
         let name = if is_ruby18(set) {
@@ -1187,9 +1220,7 @@ fn encodings_come_back_by_name() {
     );
 }
 
-
 // Encodings: carried by symbols, and changed through the API - Ruby is the oracle for the bytes
-
 
 fn ruby_set() -> Option<&'static Set> {
     sets().iter().find(|set| set.label == "ruby")
@@ -1238,12 +1269,16 @@ fn symbols_with_the_same_bytes_and_different_encodings_stay_apart() {
 fn built_symbols_with_the_same_bytes_and_different_encodings_stay_apart() {
     let mut built = Arena::builder();
     let latin = b"caf\xe9".to_vec();
-    let one = built.push_symbol_with_encoding_name(latin.clone(), b"ISO-8859-1");
-    let two = built.push_symbol_with_encoding_name(latin.clone(), b"Windows-1252");
+    let one = built
+        .push_symbol_with_encoding_name(latin.clone(), b"ISO-8859-1")
+        .unwrap();
+    let two = built
+        .push_symbol_with_encoding_name(latin.clone(), b"Windows-1252")
+        .unwrap();
     let three = built
         .push_symbol_with_encoding(latin.clone(), marshal_rs::ENCODING_ASCII_8BIT)
         .unwrap();
-    let again = built.push_symbol_with_encoding_name(latin, b"ISO-8859-1");
+    let again = built.push_symbol_with_encoding_name(latin, b"ISO-8859-1").unwrap();
     let array = built.push_array(&[one, two, three, again]).unwrap();
     built.set_root(array);
     let dumped = dump(&built);
@@ -1391,9 +1426,7 @@ fn the_reader_reports_a_symbols_encoding() {
     }
 }
 
-
 // Every encoding Ruby knows
-
 
 fn slug(name: &str) -> String {
     name.chars()
@@ -1507,7 +1540,9 @@ fn unknown_encoding_names_are_kept_and_shared() {
     let mut arena = Arena::builder();
     let first = arena.push_str_with_encoding_name(b"hi".to_vec(), b"My-Enc");
     let second = arena.push_str_with_encoding_name(b"yo".to_vec(), b"Other");
-    let symbol = arena.push_symbol_with_encoding_name(b"abc\xff".to_vec(), b"My-Enc");
+    let symbol = arena
+        .push_symbol_with_encoding_name(b"abc\xff".to_vec(), b"My-Enc")
+        .unwrap();
     let regexp = arena.push_regexp_with_encoding_name(b"ab".to_vec(), 0, b"My-Enc");
     let again = arena.push_str_with_encoding_name(b"zz".to_vec(), b"Other");
     let array = arena
@@ -1559,9 +1594,7 @@ fn unknown_encoding_names_are_kept_and_shared() {
     assert_eq!(dump(&load(&dump(&changed)).unwrap()), dump(&changed));
 }
 
-
 // The builder API against Ruby: every described value, built from its description, dumps to Ruby's bytes
-
 
 /// Little-endian magnitude of a decimal number.
 fn decimal_to_le(digits: &str) -> Vec<u8> {
@@ -1583,6 +1616,7 @@ fn decimal_to_le(digits: &str) -> Vec<u8> {
 
 /// Builds the value `desc` describes with the `push_*` API. `None`: not something the API can say (a `Time`'s
 /// zone lives in instance variables of its `_dump` data, which the description does not list).
+#[allow(clippy::too_many_lines)]
 fn build(arena: &mut Arena<'static>, desc: &Value) -> Option<u32> {
     let class = desc["class"].as_str().map(from_hex);
     // The subclass, then what the value carries besides its content: instance variables and `extend`s.
@@ -1619,7 +1653,7 @@ fn build(arena: &mut Arena<'static>, desc: &Value) -> Option<u32> {
             match desc["enc"].as_str()? {
                 // An ASCII symbol is written bare, which is what "no tag" is.
                 "US-ASCII" => arena.push_symbol_with_encoding(bytes, marshal_rs::ENCODING_ASCII_8BIT)?,
-                name => arena.push_symbol_with_encoding_name(bytes, name.as_bytes()),
+                name => arena.push_symbol_with_encoding_name(bytes, name.as_bytes())?,
             }
         }
         "str" => {
@@ -1749,15 +1783,14 @@ fn values_built_with_the_api_dump_like_ruby() {
     assert!(compared == 0 || compared > 250, "only {compared} fixtures were built");
 }
 
-
 // The mutating API against Ruby: change a loaded value, get what Ruby writes for the changed one
-
 
 fn element(arena: &Arena<'_>, index: usize) -> u32 {
     ValueRef::root(arena).at(index).unwrap().id()
 }
 
 /// The API calls that make the same change `generate.rb` makes in Ruby, by case name. `false`: refused.
+#[allow(clippy::too_many_lines, clippy::tuple_array_conversions)]
 fn apply_change(name: &str, arena: &mut Arena<'_>) -> bool {
     let root = arena.root();
     let text = |arena: &mut Arena<'_>, text: &str| arena.push_string(text.to_owned());
@@ -1943,6 +1976,7 @@ fn changes_made_with_the_api_match_what_ruby_writes() {
 
 /// Changes the API refuses leave the value as it was. The values are built here and dumped, so no Ruby is needed.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn refused_changes_leave_the_value_alone() {
     let stream = |build: &dyn Fn(&mut Arena<'static>) -> u32| {
         let mut arena = Arena::builder();
@@ -2052,9 +2086,7 @@ fn refused_changes_leave_the_value_alone() {
     });
 }
 
-
 // Core classes: what they are in the stream
-
 
 /// Time, Range, exceptions, Set, Rational, Complex, Encoding: loaded as the plain objects and wrappers they are in
 /// Marshal's own format - nothing is interpreted - and kept exactly.
@@ -2132,9 +2164,7 @@ fn core_classes_are_what_marshal_writes_for_them() {
     );
 }
 
-
 // Damaged fixtures: nothing panics, and whatever still loads dumps to something that loads to the same dump
-
 
 /// Runs `accepts.rb` on the streams in `dir`: whether Ruby's `Marshal.load` reads each one whole, by file name.
 fn ruby_accepts(set: &Set, dir: &Path) -> HashMap<String, bool> {
@@ -2166,6 +2196,7 @@ fn ruby_accepts(set: &Set, dir: &Path) -> HashMap<String, bool> {
 /// Damaged streams. marshal-rs must never panic on them, and what it accepts must dump to a fixed point. Whether Ruby
 /// accepts them is written to `damaged-report.txt` and not asserted: Ruby's leniency is not a specification.
 #[test]
+#[allow(clippy::option_if_let_else)]
 fn damaged_fixtures_never_panic_and_dump_to_a_fixed_point() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = move || {

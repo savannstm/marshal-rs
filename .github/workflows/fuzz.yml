@@ -24,9 +24,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CC: clang
+  CXX: clang++
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
   # A missing Ruby fails the fixture and matrix tests. Jobs without the old Rubies opt out of them here; the Ruby jobs override it.
   MARSHAL_SKIP_RUBIES: "1.8.1,1.8.7,1.9.2,1.9.3,2.7,3.3,3.4,matrix"
-  NIGHTLY: nightly-2026-12-05
+  RUSTFLAGS: -Ctarget-cpu=native
 
 jobs:
   fuzz:
@@ -43,6 +46,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: echo "NIGHTLY=$(cat .github/nightly)" >> "$GITHUB_ENV"
       # Pinned: AFL++'s CmpLog plugins build against rustc's LLVM, and a nightly with a newer LLVM than AFL++ supports
       # breaks every fuzz job. This one (rustc 61893d563, LLVM 23) builds them. Bump it together with the local nightly.
       - uses: dtolnay/rust-toolchain@v1
@@ -84,14 +88,17 @@ jobs:
       # Real Ruby judges what the corpus makes marshal-rs accept and write (tests/ruby_corpus.rs). The builder corpus is
       # opcodes, not data.
       - name: Compare with Ruby
-        if: ${{ !cancelled() && matrix.target != 'builder' }}
+        # No corpus means the run failed before fuzzing, and that failure is the one to report.
+        if: ${{ !cancelled() && matrix.target != 'builder' && hashFiles(format('fuzz-work/corpus/{0}/*', matrix.target)) != '' }}
         env:
           MARSHAL_RUBY_CORPUS: ${{ github.workspace }}/fuzz-work/corpus/${{ matrix.target }}
           MARSHAL_RUBY_FINDINGS: ${{ github.workspace }}/fuzz-work/findings/${{ matrix.target }}
         run: cargo test --locked --release --test ruby_corpus
-      # Saved even when the run fails, so that a finding does not throw away the progress.
+      # Saved even when the run fails on schedule/dispatch/default branch, without churning cache quota on PRs.
       - name: Save the corpus
-        if: always()
+        if: >-
+          ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)) }}
         uses: actions/cache/save@v6
         with:
           path: |

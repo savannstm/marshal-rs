@@ -46,6 +46,8 @@ pub fn decimal_to_le_bytes(text: &str) -> Option<(bool, Vec<u8>)> {
     bignum::decimal_to_le_bytes(text)
 }
 #[pyfunction]
-pub fn le_bytes_to_decimal(py: Python<'_>, negative: bool, magnitude_le: &[u8]) -> String {
-    py.detach(|| bignum::le_bytes_to_decimal(negative, magnitude_le))
+pub fn le_bytes_to_decimal(py: Python<'_>, negative: bool, magnitude_le: &[u8]) -> Option<String> {
+    // The conversion is quadratic: refuse what the core refuses everywhere else.
+    (magnitude_le.len() <= bignum::MAX_CONVERTIBLE_BYTES)
+        .then(|| py.detach(|| bignum::le_bytes_to_decimal(negative, magnitude_le)))
 }

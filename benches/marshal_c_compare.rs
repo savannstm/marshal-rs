@@ -1,32 +1,12 @@
-use marshal_rs::{Arena, dump, load};
+use marshal_rs::{dump, load};
+
+mod common;
+use common::build_fixture;
 use std::{
     process::Command,
     time::Instant,
     {collections::HashMap, hint::black_box},
 };
-
-fn build_fixture(records: usize) -> Vec<u8> {
-    let mut arena = Arena::builder();
-    let mut elements = Vec::with_capacity(records);
-
-    for i in 0..records {
-        let name = arena.push_string(format!("Record {i}"));
-        let hp = arena.push_fixnum((i % 9999) as i32);
-        let mp = arena.push_fixnum((i % 999) as i32);
-        let tag = arena.push_symbol(b"active".to_vec());
-        let ivars = [
-            (b"@name".to_vec(), name),
-            (b"@hp".to_vec(), hp),
-            (b"@mp".to_vec(), mp),
-            (b"@tag".to_vec(), tag),
-        ];
-        elements.push(arena.push_object(b"Record".to_vec(), &ivars).unwrap());
-    }
-
-    let root = arena.push_array(&elements).unwrap();
-    arena.set_root(root);
-    dump(&arena)
-}
 
 fn time_ns(iters: u32, mut f: impl FnMut()) -> u128 {
     for _ in 0..3 {
@@ -81,6 +61,7 @@ fn run_ruby() -> HashMap<(&'static str, usize), u128> {
     results
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn main() {
     const SIZES: [(usize, u32); 2] = [(100, 2000), (5000, 200)];
 

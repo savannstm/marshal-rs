@@ -11,19 +11,19 @@ let exact = 0;
 let differs = 0;
 let failed = 0;
 for (const name of (await readdir(root, { recursive: true })).sort()) {
-  if (!/\.(rxdata|rvdata2?)$/.test(name)) continue;
-  const bytes = await readFile(join(root, name));
-  try {
-    if (bytes.equals(api.dump(api.load(bytes)))) {
-      exact++;
-    } else {
-      differs++;
-      console.log("DIFFERS", name);
+    if (!/\.(rxdata|rvdata2?)$/.test(name)) continue;
+    const bytes = await readFile(join(root, name));
+    try {
+        if (bytes.equals(api.dump(api.load(bytes)))) {
+            exact++;
+        } else {
+            differs++;
+            console.log("DIFFERS", name);
+        }
+    } catch (error) {
+        failed++;
+        console.log("ERROR  ", name, error.message);
     }
-  } catch (error) {
-    failed++;
-    console.log("ERROR  ", name, error.message);
-  }
 }
 console.log(`${exact} exact, ${differs} differ, ${failed} failed`);
 if (failed) process.exitCode = 1;

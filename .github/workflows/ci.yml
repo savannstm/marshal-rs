@@ -16,16 +16,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  NIGHTLY: nightly-2026-12-05
   CARGO_TERM_COLOR: always
+  CC: clang
+  CXX: clang++
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
   # A missing Ruby fails the fixture and matrix tests. Jobs without the old Rubies opt out of them here; the Ruby jobs override it.
   MARSHAL_SKIP_RUBIES: "1.8.1,1.8.7,1.9.2,1.9.3,2.7,3.3,3.4,matrix"
 
 jobs:
   lint:
     name: Formatting and clippy
-    timeout-minutes: 20
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -49,8 +51,8 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
-    timeout-minutes: 45
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -90,8 +92,8 @@ jobs:
 
   features:
     name: Feature builds
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -117,8 +119,8 @@ jobs:
 
   msrv:
     name: MSRV (1.85)
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -136,8 +138,8 @@ jobs:
 
   c-api:
     name: C API test
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -153,17 +155,28 @@ jobs:
       # The header goes under marshal-rs/ because c_api.c includes <marshal-rs/marshal-rs.h>.
       - run: cbindgen --config capi/cbindgen.toml --crate marshal-rs-capi --output target/capi/marshal-rs/marshal-rs.h
       # Catches an example that no step below builds.
+      - name: Verify C example coverage
+        run: |
+          for file in capi/examples/*.c; do
+            case "$(basename "$file" .c)" in
+              basic|builder|convert|encoding|fixture_check|to_json|tokens) ;;
+              *) echo "Uncovered C example: $file"; exit 1 ;;
+            esac
+          done
       - name: Compile every C example
-        run: cc -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -c -Itarget/capi -Icapi/examples capi/examples/*.c
-      - run: cc -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/capi/c_api
+        run: |
+          for file in capi/examples/*.c; do
+            clang -std=c17 -Wall -Wextra -Werror -D_DEFAULT_SOURCE -c -Itarget/capi -Icapi/examples -o /dev/null "$file"
+          done
+      - run: clang -std=c11 -Wall -Wextra -Werror -Itarget/capi capi/tests/c_api.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/capi/c_api
       - name: Run C17 example
         run: |
-          cc -std=c17 -Wall -Wextra -Werror -Itarget/capi capi/examples/basic.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/basic
+          clang -std=c17 -Wall -Wextra -Werror -Itarget/capi capi/examples/basic.c target/debug/libmarshal_rs.a -lpthread -ldl -lm -o target/basic
           target/basic
       - name: Run the other C17 examples
         run: |
           for name in builder encoding convert fixture_check tokens; do
-            cc -std=c17 -Wall -Wextra -Werror -Itarget/capi "capi/examples/$name.c" target/debug/libmarshal_rs.a -lpthread -ldl -lm -o "target/$name"
+            clang -std=c17 -Wall -Wextra -Werror -Itarget/capi "capi/examples/$name.c" target/debug/libmarshal_rs.a -lpthread -ldl -lm -o "target/$name"
           done
           target/builder
           target/encoding
@@ -175,12 +188,12 @@ jobs:
       - name: C API test without std (HostAlloc)
         run: |
           cargo build --locked -p marshal-rs-capi --no-default-features --target-dir target/nostd
-          cc -std=c11 -Wall -Wextra -Werror -DMRS_TEST_NO_STD -Itarget/capi capi/tests/c_api.c target/nostd/debug/libmarshal_rs.a -lc -o target/capi/c_api_nostd
+          clang -std=c11 -Wall -Wextra -Werror -DMRS_TEST_NO_STD -Itarget/capi capi/tests/c_api.c target/nostd/debug/libmarshal_rs.a -lc -o target/capi/c_api_nostd
           target/capi/c_api_nostd
       - name: C JSON example without std (HostAlloc)
         run: |
-          cc -std=c17 -c capi/examples/yyjson/yyjson.c -o target/capi/yyjson.o
-          cc -std=c17 -Wall -Wextra -Werror -Itarget/capi -Icapi/examples capi/examples/to_json.c target/capi/yyjson.o target/nostd/debug/libmarshal_rs.a -lc -o target/capi/to_json
+          clang -std=c17 -c capi/examples/yyjson/yyjson.c -o target/capi/yyjson.o
+          clang -std=c17 -Wall -Wextra -Werror -Itarget/capi -Icapi/examples capi/examples/to_json.c target/capi/yyjson.o target/nostd/debug/libmarshal_rs.a -lc -o target/capi/to_json
           printf '\x04\x08{\x06:\x06ai\x06' > target/capi/sample.bin
           target/capi/to_json target/capi/sample.bin target/capi/sample.json
           grep -q '"__type":"hash"' target/capi/sample.json
@@ -189,17 +202,18 @@ jobs:
           PREFIX="$RUNNER_TEMP/capi-install"
           cargo cinstall --locked -p marshal-rs-capi --prefix="$PREFIX" --libdir="$PREFIX/lib"
           export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags marshal-rs) capi/tests/c_api.c $(pkg-config --libs marshal-rs) -o "$RUNNER_TEMP/capi_installed"
+          clang -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags marshal-rs) capi/tests/c_api.c $(pkg-config --libs marshal-rs) -o "$RUNNER_TEMP/capi_installed"
           LD_LIBRARY_PATH="$PREFIX/lib" "$RUNNER_TEMP/capi_installed"
 
   asan:
     name: AddressSanitizer
-    timeout-minutes: 60
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: echo "NIGHTLY=$(cat .github/nightly)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.NIGHTLY }}
@@ -235,11 +249,14 @@ jobs:
   miri:
     name: Miri
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_PANIC: unwind
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: echo "NIGHTLY=$(cat .github/nightly)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.NIGHTLY }}
@@ -322,47 +339,28 @@ jobs:
           Expand-Archive -Path $archive -DestinationPath $dir
           Add-Content -Path $env:GITHUB_ENV -Value "RUBY181=$dir\bin\ruby.exe"
           & "$dir\bin\ruby.exe" -v
-      # RubyInstaller's installer.
-      - name: Install Ruby 1.8.7
+      # RubyInstaller's installer. 1.9.2 is RPG Maker VX Ace's Ruby.
+      - name: Install Ruby 1.8.7, 1.9.2 and 1.9.3
         shell: pwsh
         run: |
-          $installer = "$env:RUNNER_TEMP\rubyinstaller-1.8.7-p374.exe"
-          Invoke-WebRequest -Uri "https://github.com/oneclick/rubyinstaller/releases/download/ruby-1.8.7-p374/rubyinstaller-1.8.7-p374.exe" -OutFile $installer
-          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne "BA66CDF0A58AA3564BBDDE77FF6075186D5C70EFB02EEB73EB372FC9D08BF9FE") {
-            throw "the Ruby 1.8.7 installer does not match its SHA-256"
+          $rubies = @(
+            @{ Version = "1.8.7"; Patch = "p374"; Var = "RUBY187"; Sha = "BA66CDF0A58AA3564BBDDE77FF6075186D5C70EFB02EEB73EB372FC9D08BF9FE" },
+            @{ Version = "1.9.2"; Patch = "p290"; Var = "RUBY192"; Sha = "A64F80A6257F02D164EE57150DCFEB4F666ABB45D5290469C8F2221B20B2A30F" },
+            @{ Version = "1.9.3"; Patch = "p551"; Var = "RUBY193"; Sha = "D0C5CFFB7215999568C18F4221B3EC41BFC5DDD374F8B30381A353F4D97F2F30" }
+          )
+          foreach ($ruby in $rubies) {
+            $name = "$($ruby.Version)-$($ruby.Patch)"
+            $installer = "$env:RUNNER_TEMP\rubyinstaller-$name.exe"
+            Invoke-WebRequest -Uri "https://github.com/oneclick/rubyinstaller/releases/download/ruby-$name/rubyinstaller-$name.exe" -OutFile $installer
+            if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $ruby.Sha) {
+              throw "the Ruby $($ruby.Version) installer does not match its SHA-256"
+            }
+            $dir = "$env:RUNNER_TEMP\ruby$($ruby.Version.Replace('.', ''))"
+            $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait -PassThru
+            if ($install.ExitCode -ne 0) { throw "the Ruby $($ruby.Version) installer exited with $($install.ExitCode)" }
+            Add-Content -Path $env:GITHUB_ENV -Value "$($ruby.Var)=$dir\bin\ruby.exe"
+            & "$dir\bin\ruby.exe" -v
           }
-          $dir = "$env:RUNNER_TEMP\ruby187"
-          $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "the Ruby 1.8.7 installer exited with $($install.ExitCode)" }
-          Add-Content -Path $env:GITHUB_ENV -Value "RUBY187=$dir\bin\ruby.exe"
-          & "$dir\bin\ruby.exe" -v
-      # 1.9.2 is RPG Maker VX Ace's Ruby.
-      - name: Install Ruby 1.9.2
-        shell: pwsh
-        run: |
-          $installer = "$env:RUNNER_TEMP\rubyinstaller-1.9.2-p290.exe"
-          Invoke-WebRequest -Uri "https://github.com/oneclick/rubyinstaller/releases/download/ruby-1.9.2-p290/rubyinstaller-1.9.2-p290.exe" -OutFile $installer
-          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne "A64F80A6257F02D164EE57150DCFEB4F666ABB45D5290469C8F2221B20B2A30F") {
-            throw "the Ruby 1.9.2 installer does not match its SHA-256"
-          }
-          $dir = "$env:RUNNER_TEMP\ruby192"
-          $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "the Ruby 1.9.2 installer exited with $($install.ExitCode)" }
-          Add-Content -Path $env:GITHUB_ENV -Value "RUBY192=$dir\bin\ruby.exe"
-          & "$dir\bin\ruby.exe" -v
-      - name: Install Ruby 1.9.3
-        shell: pwsh
-        run: |
-          $installer = "$env:RUNNER_TEMP\rubyinstaller-1.9.3-p551.exe"
-          Invoke-WebRequest -Uri "https://github.com/oneclick/rubyinstaller/releases/download/ruby-1.9.3-p551/rubyinstaller-1.9.3-p551.exe" -OutFile $installer
-          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne "D0C5CFFB7215999568C18F4221B3EC41BFC5DDD374F8B30381A353F4D97F2F30") {
-            throw "the Ruby 1.9.3 installer does not match its SHA-256"
-          }
-          $dir = "$env:RUNNER_TEMP\ruby193"
-          $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir" -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "the Ruby 1.9.3 installer exited with $($install.ExitCode)" }
-          Add-Content -Path $env:GITHUB_ENV -Value "RUBY193=$dir\bin\ruby.exe"
-          & "$dir\bin\ruby.exe" -v
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "2.7.8"
@@ -396,8 +394,8 @@ jobs:
 
   wasm:
     name: WASM tests
-    timeout-minutes: 30
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -489,14 +487,14 @@ jobs:
           abi3audit --strict --report wheels/*.whl
           python python/tests/check_wheel.py wheels/*.whl
           docker run --rm -v "$PWD:/io:ro" -w /io python:3.13-alpine \
-            sh -ec 'python -m pip install --no-index wheels/*-musllinux_1_2_x86_64.whl && python -c "import marshal_rs._native"'
+            sh -ec 'python -m pip install --no-index wheels/*-musllinux_1_2_x86_64.whl && python -I -m unittest discover -s python/tests -v'
       - uses: actions/upload-artifact@v7
         with:
           name: dist-python-x86_64-unknown-linux-musl
           path: wheels/*.whl
           if-no-files-found: error
 
-  python-wheel:
+  python-wheels:
     name: CPython abi3 wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -529,15 +527,26 @@ jobs:
           python -m pip install abi3audit
           abi3audit --strict --report wheels/*.whl
           python python/tests/check_wheel.py wheels/*.whl
+      - name: Build and verify source distribution
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python -m pip install 'maturin>=1.16,<2'
+          maturin sdist -m python/Cargo.toml --out wheels
+          python -m pip wheel --no-deps wheels/*.tar.gz --wheel-dir target/sdist-wheel
+          python -m pip install --no-index --force-reinstall target/sdist-wheel/*.whl
+          python -I -m unittest discover -s python/tests -v
       - uses: actions/upload-artifact@v7
         with:
           name: dist-python-${{ runner.os }}
-          path: wheels/*.whl
+          path: |
+            wheels/*.whl
+            wheels/*.tar.gz
           if-no-files-found: error
 
   python-test:
     name: CPython ${{ matrix.python }} (${{ matrix.os }})
-    needs: python-wheel
+    needs: python-wheels
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -560,7 +569,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --no-index wheels/*.whl
-          python -I -m unittest discover -s python/tests
+          python -I -m unittest discover -s python/tests -v
           for name in basic tokens builder encoding; do python -I "python/examples/$name.py"; done
           printf '\x04\x08"\x07\xc3\xa9' > old.rxdata
           python -I python/examples/convert.py old.rxdata new.rxdata UTF-8
@@ -575,8 +584,8 @@ jobs:
 
   dist:
     name: C library (${{ matrix.target }})
-    timeout-minutes: 30
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -636,6 +645,7 @@ jobs:
   docs:
     name: Rustdoc (${{ matrix.features || 'default' }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -656,6 +666,7 @@ jobs:
   capi-docs:
     name: C binding docs (${{ matrix.features || 'default' }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -675,6 +686,7 @@ jobs:
   wasm-docs:
     name: Wasm binding docs (${{ matrix.features || 'default' }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -690,7 +702,7 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo doc --locked --no-deps --target wasm32-unknown-unknown -p marshal-rs-wasm ${{ matrix.features }}
+      - run: cargo doc --locked --no-deps --target-dir target/wasm-docs --target wasm32-unknown-unknown -p marshal-rs-wasm ${{ matrix.features }}
 
   tsan:
     runs-on: ubuntu-24.04
@@ -702,9 +714,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - run: echo "NIGHTLY=$(cat .github/nightly)" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: ${{ env.NIGHTLY }}
           components: rust-src
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --all-features -p marshal-rs --test serde_binary
+      # The C API's arenas share one copy of the input between threads.
+      - run: cargo test --locked -Zbuild-std --target x86_64-unknown-linux-gnu --all-features -p marshal-rs-capi --lib arenas_of_one_list

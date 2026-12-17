@@ -7,7 +7,7 @@
 //! MrsArena* arena = mrs_load(bytes, length, &error);
 //! if (arena) mrs_arena_free(arena);
 //! ```
-
+#![allow(clippy::missing_safety_doc)]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
@@ -129,6 +129,7 @@ impl Drop for InputCopy {
 /// `mrs_arena_free`.
 ///
 /// The fields drop in order, so the arena (which borrows from the input copy) is gone before the copy is.
+#[allow(dead_code)]
 pub struct MrsArena(Arena<'static>, Option<Arc<InputCopy>>);
 
 // C may hand each arena of a list to its own thread, so what they share has to be thread-safe.
@@ -247,26 +248,14 @@ pub enum MrsRubyVersion {
     V4_0 = 7,
 }
 
-/// The version `value` names, if it is an `MrsRubyVersion`.
+/// The version `value` names, if it is an `MrsRubyVersion`: the values are indexes into `RubyVersion::ALL`.
 const fn version_arg(value: u32) -> Option<RubyVersion> {
-    const VERSIONS: [(MrsRubyVersion, RubyVersion); 8] = [
-        (MrsRubyVersion::V1_8_1, RubyVersion::V1_8_1),
-        (MrsRubyVersion::V1_8_7, RubyVersion::V1_8_7),
-        (MrsRubyVersion::V1_9_2, RubyVersion::V1_9_2),
-        (MrsRubyVersion::V1_9_3, RubyVersion::V1_9_3),
-        (MrsRubyVersion::V2_7, RubyVersion::V2_7),
-        (MrsRubyVersion::V3_3, RubyVersion::V3_3),
-        (MrsRubyVersion::V3_4, RubyVersion::V3_4),
-        (MrsRubyVersion::V4_0, RubyVersion::V4_0),
-    ];
-    let mut at = 0;
-    while at < VERSIONS.len() {
-        if VERSIONS[at].0 as u32 == value {
-            return Some(VERSIONS[at].1);
-        }
-        at += 1;
+    let at = value as usize;
+    if at < RubyVersion::ALL.len() {
+        Some(RubyVersion::ALL[at])
+    } else {
+        None
     }
-    None
 }
 
 /// The error for a number that is no `MrsRubyVersion`.
@@ -284,17 +273,9 @@ pub struct MrsLoadError {
 
 impl From<ReadError> for MrsLoadError {
     fn from(err: ReadError) -> Self {
-        let offset = match err {
-            ReadError::UnexpectedEof { offset }
-            | ReadError::InvalidTag { offset, .. }
-            | ReadError::TrailingData { offset }
-            | ReadError::EmptyName { offset }
-            | ReadError::NegativeLength { offset, .. } => offset,
-            _ => 0,
-        };
         Self {
             code: err.into(),
-            offset,
+            offset: err.offset().unwrap_or(0),
         }
     }
 }
@@ -311,6 +292,30 @@ unsafe fn put<T>(out: *mut T, value: T) {
     if !out.is_null() {
         unsafe { out.write(value) };
     }
+}
+
+/// Writes `bytes` as a borrowed `(pointer, length)` pair to the out-parameters, either of which may be `NULL`.
+unsafe fn put_bytes(out_ptr: *mut *const u8, out_len: *mut usize, bytes: &[u8]) {
+    unsafe {
+        put(out_ptr, bytes.as_ptr());
+        put(out_len, bytes.len());
+    }
+}
+
+/// `put`, then `true`, for a value that is there; `false` for one that is not.
+unsafe fn put_some<T>(out: *mut T, value: Option<T>) -> bool {
+    value.is_some_and(|value| {
+        unsafe { put(out, value) };
+        true
+    })
+}
+
+/// `put_bytes`, then `true`, for bytes that are there; `false` for none.
+unsafe fn put_some_bytes(out_ptr: *mut *const u8, out_len: *mut usize, bytes: Option<&[u8]>) -> bool {
+    bytes.is_some_and(|bytes| {
+        unsafe { put_bytes(out_ptr, out_len, bytes) };
+        true
+    })
 }
 
 /// Builds a byte slice from a C `(pointer, length)`. `None` if `ptr` is `NULL` with `len > 0` or `len > MAX_LEN`.
@@ -353,9 +358,7 @@ pub unsafe extern "C" fn mrs_load(buf: *const u8, len: usize, out_error: *mut Mr
     let mut detail = NO_ERROR;
     // SAFETY: The caller supplies the input slice and detail is writable.
     let arena = unsafe { mrs_load_ex(buf, len, &raw mut detail) };
-    if !out_error.is_null() {
-        unsafe { *out_error = detail.code };
-    }
+    unsafe { put(out_error, detail.code) };
     arena
 }
 
@@ -369,9 +372,13 @@ pub unsafe extern "C" fn mrs_load_ex(buf: *const u8, len: usize, out_error: *mut
     unsafe { load_one(buf, len, out_error, marshal_rs::load) }
 }
 
-/// `mrs_load_ex`, reading the stream as the Ruby `version` (an `MrsRubyVersion`) does: what it refuses is an error
+/// `mrs_load_ex`, reading the stream as the Ruby `version` (an `MrsRubyVersion`) does.
+///
+/// What it refuses is an error
 /// (`Unsupported`), and what every Ruby accepts but `mrs_load` does not is accepted, bytes after the value
-/// included. The arena remembers the version, which its builder functions then follow. `NULL` with `Unsupported`
+/// included.
+///
+/// The arena remembers the version, which its builder functions then follow. `NULL` with `Unsupported`
 /// for an unknown version.
 ///
 /// # Safety
@@ -414,9 +421,7 @@ unsafe fn load_one(
         Ok(arena) => (Box::into_raw(Box::new(MrsArena(arena, Some(input)))), NO_ERROR),
         Err(err) => (core::ptr::null_mut(), err.into()),
     };
-    if !out_error.is_null() {
-        unsafe { *out_error = detail };
-    }
+    unsafe { put(out_error, detail) };
     arena
 }
 
@@ -482,9 +487,7 @@ unsafe fn load_list(
         }
         Err(err) => (core::ptr::null_mut(), err.into()),
     };
-    if !out_error.is_null() {
-        unsafe { *out_error = detail };
-    }
+    unsafe { put(out_error, detail) };
     list
 }
 
@@ -533,7 +536,9 @@ pub unsafe extern "C" fn mrs_arena_free(arena: *mut MrsArena) {
 }
 
 /// Dumps `arena` back to Marshal bytes into a freshly heap-allocated buffer; `*out_len` receives
-/// its length. Free the result with `mrs_buffer_free`. Returns `NULL` if `out_len` is `NULL`, since a buffer
+/// its length.
+///
+/// Free the result with `mrs_buffer_free`. Returns `NULL` if `out_len` is `NULL`, since a buffer
 /// cannot be freed without its length.
 ///
 /// # Safety
@@ -591,47 +596,26 @@ pub unsafe extern "C" fn mrs_kind(arena: *const MrsArena, id: MrsValueId) -> Mrs
 /// Writes the value to `*out` and returns `true` if it is a `true`/`false`, else returns `false`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_as_bool(arena: *const MrsArena, id: MrsValueId, out: *mut bool) -> bool {
-    match val!(arena, id, false).as_bool() {
-        Some(v) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out, v);
-            }
-            true
-        }
-        None => false,
-    }
+    let value = val!(arena, id, false).as_bool();
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some(out, value) }
 }
 
 /// Writes the value to `*out` and returns `true` if it is a fixnum (or a bignum that fits), else
 /// returns `false`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_as_i64(arena: *const MrsArena, id: MrsValueId, out: *mut i64) -> bool {
-    match val!(arena, id, false).as_i64() {
-        Some(v) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out, v);
-            }
-            true
-        }
-        None => false,
-    }
+    let value = val!(arena, id, false).as_i64();
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some(out, value) }
 }
 
 /// Writes the value to `*out` and returns `true` if it is a float, else returns `false`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_as_f64(arena: *const MrsArena, id: MrsValueId, out: *mut f64) -> bool {
-    match val!(arena, id, false).as_f64() {
-        Some(v) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out, v);
-            }
-            true
-        }
-        None => false,
-    }
+    let value = val!(arena, id, false).as_f64();
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some(out, value) }
 }
 
 /// Borrowed pointer into `arena`'s storage - valid as long as `arena` is not freed. Works for
@@ -645,17 +629,8 @@ pub unsafe extern "C" fn mrs_as_bytes(
 ) -> bool {
     let v = val!(arena, id, false);
     let bytes = v.as_bytes().or_else(|| v.as_symbol_bytes());
-    match bytes {
-        Some(b) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out_ptr, b.as_ptr());
-                put(out_len, b.len());
-            }
-            true
-        }
-        None => false,
-    }
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some_bytes(out_ptr, out_len, bytes) }
 }
 
 /// Borrowed pointer to the value's declared class/module name, if any.
@@ -666,17 +641,9 @@ pub unsafe extern "C" fn mrs_class_name(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    match val!(arena, id, false).class_name() {
-        Some(b) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out_ptr, b.as_ptr());
-                put(out_len, b.len());
-            }
-            true
-        }
-        None => false,
-    }
+    let bytes = val!(arena, id, false).class_name();
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some_bytes(out_ptr, out_len, bytes) }
 }
 
 /// Borrowed pointer to a `Class`/`Module` value's path. Distinct from `mrs_class_name`, which is the value's declared class.
@@ -687,17 +654,9 @@ pub unsafe extern "C" fn mrs_as_path(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    match val!(arena, id, false).as_path() {
-        Some(b) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out_ptr, b.as_ptr());
-                put(out_len, b.len());
-            }
-            true
-        }
-        None => false,
-    }
+    let bytes = val!(arena, id, false).as_path();
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some_bytes(out_ptr, out_len, bytes) }
 }
 
 /// A `Regexp`'s source pattern (borrowed) and its option bits (`1`=ignorecase, `2`=extended,
@@ -714,8 +673,7 @@ pub unsafe extern "C" fn mrs_as_regexp(
         Some((source, options)) => {
             // SAFETY: Each output is null or writable under the C API contract.
             unsafe {
-                put(out_ptr, source.as_ptr());
-                put(out_len, source.len());
+                put_bytes(out_ptr, out_len, source);
                 put(out_options, options);
             }
             true
@@ -728,16 +686,9 @@ pub unsafe extern "C" fn mrs_as_regexp(
 /// `MRS_ENCODING_CUSTOM` (255) means the name is not in the table, so use `mrs_encoding_name`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_encoding_id(arena: *const MrsArena, id: MrsValueId, out: *mut u8) -> bool {
-    match val!(arena, id, false).encoding_id() {
-        Some(v) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out, v);
-            }
-            true
-        }
-        None => false,
-    }
+    let value = val!(arena, id, false).encoding_id();
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some(out, value) }
 }
 
 /// Borrowed pointer to the name behind `mrs_encoding_id`. Valid until `arena` is freed.
@@ -748,23 +699,18 @@ pub unsafe extern "C" fn mrs_encoding_name(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    match val!(arena, id, false).encoding_name() {
-        Some(b) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out_ptr, b.as_ptr());
-                put(out_len, b.len());
-            }
-            true
-        }
-        None => false,
-    }
+    let bytes = val!(arena, id, false).encoding_name();
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some_bytes(out_ptr, out_len, bytes) }
 }
 
 /// A `Bignum`'s value as a decimal string, in a freshly heap-allocated buffer - release it with
-/// `mrs_buffer_free`, exactly like `mrs_dump`'s result. Nothing is allocated or written if either
+/// `mrs_buffer_free`, exactly like `mrs_dump`'s result.
+///
+/// Nothing is allocated or written if either
 /// out-parameter is `NULL`.
 #[unsafe(no_mangle)]
+#[allow(clippy::option_if_let_else)]
 pub unsafe extern "C" fn mrs_as_bignum_decimal(
     arena: *const MrsArena,
     id: MrsValueId,
@@ -877,17 +823,9 @@ pub unsafe extern "C" fn mrs_member_name_at(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    match val!(arena, id, false).member_at(index as usize) {
-        Some((name, _)) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out_ptr, name.as_ptr());
-                put(out_len, name.len());
-            }
-            true
-        }
-        None => false,
-    }
+    let bytes = val!(arena, id, false).member_at(index as usize).map(|(name, _)| name);
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some_bytes(out_ptr, out_len, bytes) }
 }
 
 /// The value of the member at `index` of a `Struct`/`Object`, or `MRS_VALUE_ID_NONE` when out of
@@ -940,17 +878,9 @@ pub unsafe extern "C" fn mrs_extension_at(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    match val!(arena, id, false).extensions().nth(index as usize) {
-        Some(name) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out_ptr, name.as_ptr());
-                put(out_len, name.len());
-            }
-            true
-        }
-        None => false,
-    }
+    let bytes = val!(arena, id, false).extensions().nth(index as usize);
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some_bytes(out_ptr, out_len, bytes) }
 }
 
 /// The number of instance variables the value carried besides its encoding (rare).
@@ -968,17 +898,12 @@ pub unsafe extern "C" fn mrs_extra_ivar_name_at(
     out_ptr: *mut *const u8,
     out_len: *mut usize,
 ) -> bool {
-    match val!(arena, id, false).extra_ivars().nth(index as usize) {
-        Some((name, _)) => {
-            // SAFETY: Each output is null or writable under the C API contract.
-            unsafe {
-                put(out_ptr, name.as_ptr());
-                put(out_len, name.len());
-            }
-            true
-        }
-        None => false,
-    }
+    let bytes = val!(arena, id, false)
+        .extra_ivars()
+        .nth(index as usize)
+        .map(|(name, _)| name);
+    // SAFETY: Each output is null or writable under the C API contract.
+    unsafe { put_some_bytes(out_ptr, out_len, bytes) }
 }
 
 /// Value of the extra instance variable at `index`, or `MRS_VALUE_ID_NONE`.
@@ -1056,7 +981,7 @@ pub const extern "C" fn mrs_version() -> *const core::ffi::c_char {
 // -- building and editing: every function refuses what does not fit and changes nothing --
 
 /// Marshal stores a length as a packed `i32`.
-const MAX_LEN: usize = i32::MAX as usize;
+const MAX_LEN: usize = marshal_rs::wire::MAX_LEN;
 
 /// A copy of `len` bytes at `ptr`, `None` if `ptr` is `NULL` with `len > 0` or `len` is more than Marshal can store.
 unsafe fn bytes_vec(ptr: *const u8, len: usize) -> Option<Vec<u8>> {
@@ -1105,7 +1030,9 @@ pub extern "C" fn mrs_arena_new_as(version: u32) -> *mut MrsArena {
     })
 }
 
-/// Rewrites the arena to what the Ruby `version` writes, which its builder functions then follow. The arena is read
+/// Rewrites the arena to what the Ruby `version` writes, which its builder functions then follow.
+///
+/// The arena is read
 /// as the version it already has, or 4.0: load Ruby 1.8 data with `mrs_load_as` first. `encoding` names the encoding
 /// to give untagged strings and non-ASCII names for 1.9 and later; pass `NULL, 0` to leave them binary.
 ///
@@ -1219,7 +1146,10 @@ pub unsafe extern "C" fn mrs_push_symbol(arena: *mut MrsArena, name: *const u8, 
 }
 
 /// Pushes a symbol tagged with the encoding called `encoding` (for example `"Shift_JIS"`; `"ASCII-8BIT"` is no
-/// tag at all); the bytes are stored as they are. `MRS_VALUE_ID_NONE` if either length is above `i32::MAX`.
+/// tag at all); the bytes are stored as they are.
+///
+/// `MRS_VALUE_ID_NONE` if either length is above `i32::MAX`, or the
+/// arena's Ruby (1.9 and later) cannot load the bytes in that encoding.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_push_symbol_with_encoding(
     arena: *mut MrsArena,
@@ -1232,15 +1162,18 @@ pub unsafe extern "C" fn mrs_push_symbol_with_encoding(
     match (unsafe { bytes_arg(name, len) }, unsafe {
         bytes_arg(encoding, encoding_len)
     }) {
-        (Some(name), Some(encoding)) if !encoding.is_empty() => {
-            arena.0.push_symbol_with_encoding_name(name.to_vec(), encoding)
-        }
+        (Some(name), Some(encoding)) if !encoding.is_empty() => arena
+            .0
+            .push_symbol_with_encoding_name(name.to_vec(), encoding)
+            .unwrap_or(MRS_VALUE_ID_NONE),
         _ => MRS_VALUE_ID_NONE,
     }
 }
 
 /// Pushes a float from its text as Ruby writes it (`"1.5"`, `"inf"`, `"nan"`, or the text of Ruby 1.9.2 and earlier
-/// with its NUL and mantissa bytes), read as Ruby reads it. `MRS_VALUE_ID_NONE` if `len` is above `i32::MAX`.
+/// with its NUL and mantissa bytes), read as Ruby reads it.
+///
+/// `MRS_VALUE_ID_NONE` if `len` is above `i32::MAX`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_push_float_text(arena: *mut MrsArena, text: *const u8, len: usize) -> MrsValueId {
     let arena = arena_mut!(arena, MRS_VALUE_ID_NONE);
@@ -1322,9 +1255,11 @@ pub unsafe extern "C" fn mrs_push_hash(
     let (Some(keys), Some(values)) = (unsafe { items_arg(keys, count) }, unsafe { items_arg(values, count) }) else {
         return MRS_VALUE_ID_NONE;
     };
-    let pairs: Vec<(ValueId, ValueId)> = keys.iter().copied().zip(values.iter().copied()).collect();
     let default = (default_value != MRS_VALUE_ID_NONE).then_some(default_value);
-    arena.0.push_hash(&pairs, default).unwrap_or(MRS_VALUE_ID_NONE)
+    arena
+        .0
+        .push_hash_columns(keys, values, default)
+        .unwrap_or(MRS_VALUE_ID_NONE)
 }
 
 unsafe fn push_members_c(
@@ -1556,7 +1491,9 @@ pub unsafe extern "C" fn mrs_set_string_text(
 }
 
 /// Overwrites the bytes of the string `id` in place, keeping its encoding tag: `bytes` are taken to be in that
-/// encoding, and are not checked. `false` if `id` is not a string with a declared encoding, or `len` is above
+/// encoding, and are not checked.
+///
+/// `false` if `id` is not a string with a declared encoding, or `len` is above
 /// `i32::MAX`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_set_string_content(
@@ -1583,7 +1520,9 @@ pub unsafe extern "C" fn mrs_set_bytes_content(
 }
 
 /// Overwrites the bytes of the string `id` in place and tags them with the encoding called `encoding` (for
-/// example `"Shift_JIS"`); nothing is transcoded or checked. `false` if `id` is not a string, `encoding` is
+/// example `"Shift_JIS"`); nothing is transcoded or checked.
+///
+/// `false` if `id` is not a string, `encoding` is
 /// empty, or either length is above `i32::MAX`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_set_string_with_encoding(
@@ -1613,8 +1552,11 @@ pub unsafe extern "C" fn mrs_set_string_with_encoding(
 }
 
 /// Changes the declared encoding of the string, regexp or symbol `id` to the one with `encoding_id` (see
-/// `mrs_encoding_id`), without touching its bytes - like `force_encoding`. `false` for any other kind of value,
-/// or an id outside the table (including `MRS_ENCODING_CUSTOM`; use `mrs_set_encoding_name` for those).
+/// `mrs_encoding_id`), without touching its bytes - like `force_encoding`.
+///
+/// `false` for any other kind of value,
+/// an id outside the table (including `MRS_ENCODING_CUSTOM`; use `mrs_set_encoding_name` for those), or a symbol
+/// the arena's Ruby (1.9 and later) cannot load in that encoding.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrs_set_encoding(arena: *mut MrsArena, id: MrsValueId, encoding_id: u8) -> bool {
     arena_mut!(arena, false).0.set_encoding(id, encoding_id)
@@ -1629,7 +1571,7 @@ pub unsafe extern "C" fn mrs_set_encoding_name(
     len: usize,
 ) -> bool {
     let arena = arena_mut!(arena, false);
-    unsafe { bytes_arg(encoding, len) }.is_some_and(|name| !name.is_empty() && arena.0.set_encoding_name(id, name))
+    unsafe { bytes_arg(encoding, len) }.is_some_and(|name| arena.0.set_encoding_name(id, name))
 }
 
 /// `mrs_set_mantissa_bytes` mode: each float keeps the mantissa bytes it was loaded or built with (the default).

@@ -26,10 +26,13 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [features]
 default = ["std"]
 std = ["marshal-rs-core/std"]
+# `cargo-c` enables this feature and refuses a package without it.
 capi = []
 
 [dependencies]
-marshal-rs-core = { package = "marshal-rs", path = "..", default-features = false, features = ["alloc"] }
+marshal-rs-core = { package = "marshal-rs", path = "..", default-features = false, features = [
+    "alloc",
+] }
 
 [lints]
 workspace = true

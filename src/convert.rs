@@ -102,7 +102,7 @@ impl Arena<'_> {
         self.check_encodings(&written, target, untagged)?;
 
         self.convert_symbols(&written, target, untagged);
-        self.drop_unwritten_ivars(&written, target);
+        self.drop_unwritten(&written, target);
         // Strings that name an encoding stay as they are.
         let mut names: BTreeSet<ValueId> = self.name_nodes.iter().copied().collect();
         for &id in &written.values {
@@ -116,10 +116,16 @@ impl Arena<'_> {
                     .filter(|&value| matches!(self.node(value).kind, Kind::Bytes | Kind::Str)),
             );
         }
+        // Appended and sorted once: inserting each into the sorted list would shift the tail per tag.
+        let mut tags = Vec::new();
         for &id in &written.values {
             if !names.contains(&id) {
-                self.convert_value(id, source, target, untagged);
+                self.convert_value(id, source, target, untagged, &mut tags);
             }
+        }
+        if !tags.is_empty() {
+            self.extra_ivars.append(&mut tags);
+            self.extra_ivars.sort_by_key(|&(owner, ..)| owner);
         }
         self.version = Some(target);
         Ok(())
@@ -325,16 +331,13 @@ impl Arena<'_> {
                     self.sym_encodings[at] = id;
                     if let Some(name) = custom {
                         let blob = self.intern_encoding_name(Cow::Owned(name.to_vec()));
-                        let place = self.sym_custom.partition_point(|entry| entry.0 < sym);
-                        self.sym_custom.insert(place, (sym, blob));
+                        self.sym_custom.insert(sym, blob);
                     }
                 }
             }
             let tag = self.sym_encodings[at];
             if tag != ENCODING_CUSTOM {
-                if let Ok(place) = self.sym_custom.binary_search_by_key(&sym, |entry| entry.0) {
-                    self.sym_custom.remove(place);
-                }
+                self.sym_custom.remove(&sym);
             }
             if target.is_1_9() && tag == ENCODING_ASCII_8BIT && !self.symbols[at].is_ascii() {
                 wrapped_now.push(sym);
@@ -348,14 +351,26 @@ impl Arena<'_> {
         self.forget_symbol_index();
     }
 
-    /// Removes the instance variables Ruby `target` does not write: encodings and the `ruby2_keywords` flag where
-    /// it has none.
-    fn drop_unwritten_ivars(&mut self, written: &Written, target: RubyVersion) {
+    /// Removes the `extend`s and instance variables Ruby `target` does not write: encodings and the `ruby2_keywords`
+    /// flag where it has none.
+    fn drop_unwritten(&mut self, written: &Written, target: RubyVersion) {
         let mut seen = alloc::vec![false; self.nodes.len()];
         for &id in &written.values {
             seen[id as usize] = true;
         }
+        // Only 1.8.1 writes the modules of a `marshal_dump` or `_dump` value.
+        if target != RubyVersion::V1_8_1 {
+            let nodes = &self.nodes;
+            self.extensions.retain(|&(owner, _)| {
+                !seen[owner as usize]
+                    || !nodes[owner as usize]
+                        .flags
+                        .intersects(Flags::USER_MARSHAL.with(Flags::USER_DEFINED))
+            });
+        }
         let (nodes, symbols) = (&self.nodes, &self.symbols);
+        // The one class or module whose tag has been kept; the list is sorted by owner.
+        let mut tagged = None;
         self.extra_ivars.retain(|&(owner, name, _)| {
             if !seen[owner as usize] {
                 return true;
@@ -365,23 +380,35 @@ impl Arena<'_> {
             match &*symbols[name as usize] {
                 b"K" => target >= RubyVersion::V2_7 && (node.kind == Kind::Hash || wrapper),
                 b"E" | b"encoding" if target.is_1_8() => false,
-                // Class and module tags are rewritten with the value. A string or regexp is tagged by its
-                // encoding, so such an ivar there is a stray one; of the rest only 1.9 writes one, on a
-                // `marshal_dump` string.
-                b"E" | b"encoding" => matches!(node.kind, Kind::Class | Kind::Module) || wrapper && target.is_1_9(),
+                // 3.3 and later load one tag on a class or module, and none on a legacy module; 1.8 to 1.9.3 load a
+                // tag they do not write, and 2.7 refuses it. Nested wrappers in a damaged stream can give more.
+                b"E" | b"encoding" if matches!(node.kind, Kind::Class | Kind::Module) => {
+                    target >= RubyVersion::V3_3
+                        && !node.flags.contains(Flags::OLD_MODULE)
+                        && tagged.replace(owner) != Some(owner)
+                }
+                // A string or regexp is tagged by its encoding, so such an ivar there is a stray one; of the rest
+                // only 1.9 writes one, on a `marshal_dump` string.
+                b"E" | b"encoding" => wrapper && target.is_1_9(),
                 _ => true,
             }
         });
     }
 
-    fn convert_value(&mut self, id: ValueId, source: RubyVersion, target: RubyVersion, untagged: Option<Tag<'_>>) {
+    fn convert_value(
+        &mut self,
+        id: ValueId,
+        source: RubyVersion,
+        target: RubyVersion,
+        untagged: Option<Tag<'_>>,
+        tags: &mut Vec<(ValueId, SymId, ValueId)>,
+    ) {
         let node = *self.node(id);
-        let wrapper = node.flags.intersects(Flags::WRAPPER);
-        // Only 1.8.1 writes the modules of a `marshal_dump` or `_dump` value.
+        // Their entries in `extensions` went in `drop_unwritten`.
         if target != RubyVersion::V1_8_1 && node.flags.intersects(Flags::USER_MARSHAL.with(Flags::USER_DEFINED)) {
-            self.remove_extensions(id);
+            self.nodes[id as usize].flags = self.nodes[id as usize].flags.without(Flags::EXTENDED);
         }
-        if wrapper {
+        if node.flags.intersects(Flags::WRAPPER) {
             if !target.is_1_8() {
                 self.nodes[id as usize].bits &= !Node::EMPTY_IVARS;
             }
@@ -406,7 +433,7 @@ impl Arena<'_> {
                 }
             }
             Kind::Regexp => self.convert_regexp(id, source, target, untagged),
-            Kind::Class | Kind::Module => self.convert_path(id, target, untagged),
+            Kind::Class | Kind::Module => self.convert_path(id, target, untagged, tags),
             Kind::Hash if target < RubyVersion::V3_3 => {
                 if node.bits & Node::IDENTITY_SUBCLASS != 0 {
                     self.nodes[id as usize].bits &= !Node::IDENTITY_SUBCLASS;
@@ -492,24 +519,22 @@ impl Arena<'_> {
         node.b = (node.b & !0xFF) | u32::from(options);
     }
 
-    /// Tags a class or module reference as Ruby 3.3 and later do, or takes its tag away.
-    fn convert_path(&mut self, id: ValueId, target: RubyVersion, untagged: Option<Tag<'_>>) {
+    /// Tags a class or module reference that has no tag as Ruby 3.3 and later do, pushing the tag to `tags`.
+    fn convert_path(
+        &mut self,
+        id: ValueId,
+        target: RubyVersion,
+        untagged: Option<Tag<'_>>,
+        tags: &mut Vec<(ValueId, SymId, ValueId)>,
+    ) {
         let node = *self.node(id);
         if target < RubyVersion::V3_3 || node.flags.contains(Flags::OLD_MODULE) {
-            // 1.8 to 1.9.3 load a tag they do not write; 2.7 and later refuse it here.
-            let symbols = &self.symbols;
-            self.extra_ivars
-                .retain(|&(owner, name, _)| owner != id || !matches!(&*symbols[name as usize], b"E" | b"encoding"));
             return;
         }
-        // 3.3 and later load one tag. Nested wrappers in a damaged stream can give more.
-        let mut tagged = false;
-        let symbols = &self.symbols;
-        self.extra_ivars.retain(|&(owner, name, _)| {
-            owner != id
-                || !matches!(&*symbols[name as usize], b"E" | b"encoding")
-                || !core::mem::replace(&mut tagged, true)
-        });
+        let tagged = self
+            .extra_ivars_of(id)
+            .iter()
+            .any(|ivar| matches!(self.symbol_bytes(ivar.1), b"E" | b"encoding"));
         let path = self.blob(node.a);
         if tagged || path.is_ascii() {
             return;
@@ -529,6 +554,6 @@ impl Arena<'_> {
             (b"encoding".as_slice(), self.push_bytes(name.to_vec()))
         };
         let symbol = self.intern_symbol_tagged(Cow::Owned(symbol.to_vec()), ENCODING_ASCII_8BIT, None);
-        self.insert_extra_ivar(id, symbol, value);
+        tags.push((id, symbol, value));
     }
 }
