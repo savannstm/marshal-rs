@@ -31,7 +31,8 @@ fn packed_int_roundtrip() {
     ] {
         roundtrip(value);
     }
-    // Dense around the one-, two- and three-byte boundaries.
+    // Dense around the one-, two- and three-byte boundaries (too slow under Miri).
+    #[cfg(not(miri))]
     for value in -70_000..=70_000 {
         roundtrip(value);
     }

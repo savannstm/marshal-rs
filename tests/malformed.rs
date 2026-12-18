@@ -490,6 +490,7 @@ fn wrapped_utf8_symbol_keeps_encoding_and_round_trips() {
 }
 
 /// A cycle of `marshal_dump` wrappers amid many other wrappers must cost the cycle's length to read, not the arena's.
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 #[test]
 fn wrapper_cycle_is_cheap_to_read_among_many_wrappers() {
     const WRAPPERS: usize = 100_000;
