@@ -35,6 +35,7 @@ pub fn dump_into(arena: &Arena<'_>, out: &mut Vec<u8>) {
         writer: Writer::new(out),
         arena,
         sym_link: alloc::vec![u32::MAX; arena.symbols.len()],
+        symbol_links: BTreeMap::new(),
         obj_link: alloc::vec![u32::MAX; arena.nodes.len()],
         next_sym: 0,
         next_obj: 0,
@@ -53,6 +54,9 @@ struct Dumper<'o, 'r, 'a> {
     writer: Writer<&'o mut Vec<u8>>,
     arena: &'r Arena<'a>,
     sym_link: Vec<u32>,
+    /// Table index of each symbol as written, by its bytes, encoding, custom encoding and wrapper: two arena
+    /// symbols that write the same bytes are one symbol, so the repeat is a link.
+    symbol_links: BTreeMap<(&'r [u8], u8, Option<&'r [u8]>, bool), u32>,
     obj_link: Vec<u32>,
     next_sym: u32,
     next_obj: u32,
@@ -109,14 +113,11 @@ impl<'r> Dumper<'_, 'r, '_> {
     }
 
     fn write_symbol_ref(&mut self, sym: SymId) {
-        let slot = &mut self.sym_link[sym as usize];
-        if *slot != u32::MAX {
-            let _ = self.writer.write_symbol_link(*slot);
+        let existing = self.sym_link[sym as usize];
+        if existing != u32::MAX {
+            let _ = self.writer.write_symbol_link(existing);
             return;
         }
-        let idx = self.next_sym;
-        self.next_sym += 1;
-        *slot = idx;
         let arena = self.arena;
         let bytes = arena.symbol_bytes(sym);
         // A symbol's encoding is written as a `TYPE_IVAR` wrapper, or bare when it has none. Ruby 1.8 has no
@@ -125,6 +126,21 @@ impl<'r> Dumper<'_, 'r, '_> {
         let legacy = arena.version().is_some_and(crate::wire::RubyVersion::is_1_8);
         let tagged = !legacy && encoding != crate::encoding::ENCODING_ASCII_8BIT;
         let wrapped = !legacy && (tagged || arena.symbol_wrapped(sym));
+        // Only a tagged symbol writes its encoding, so a bare one is keyed without it.
+        let key = if tagged {
+            (bytes, encoding, arena.symbol_custom_encoding(sym), wrapped)
+        } else {
+            (bytes, crate::encoding::ENCODING_ASCII_8BIT, None, wrapped)
+        };
+        if let Some(&idx) = self.symbol_links.get(&key) {
+            self.sym_link[sym as usize] = idx;
+            let _ = self.writer.write_symbol_link(idx);
+            return;
+        }
+        let idx = self.next_sym;
+        self.next_sym += 1;
+        self.sym_link[sym as usize] = idx;
+        self.symbol_links.insert(key, idx);
         if wrapped {
             let _ = self.writer.write_ivar_wrap_tag();
         }

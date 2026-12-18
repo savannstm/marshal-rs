@@ -1,6 +1,6 @@
 #![cfg(feature = "alloc")]
 
-use marshal_rs::{dump, load};
+use marshal_rs::{Arena, ENCODING_ASCII_8BIT, ENCODING_UTF_8, ENCODING_US_ASCII, dump, load};
 
 /// `[bignum, I e:D u"\xc3\xa9" with encoding "Bogus", link to object 3]`. The `u` value sits inside an `I` wrap and an
 /// `e` extension, so Ruby numbers it after its ivars: object 2 is the encoding name, object 3 the `u` value, and the
@@ -225,4 +225,21 @@ fn convert_to_refuses_a_class_tag_that_names_no_encoding() {
     assert!(arena.convert_to(RubyVersion::V4_0, None).is_err());
     arena.convert_to(RubyVersion::V2_7, None).expect("2.7 drops the tag");
     load_as(&dump(&arena), RubyVersion::V2_7).expect("own output loads");
+}
+
+/// Two symbols that end up with the same name and encoding are one symbol on the wire. Retagging the second to
+/// ASCII-8BIT leaves two arena symbols that write `:A`, and the dump must write it once, as a link, so that a reload
+/// dumps the same bytes.
+#[test]
+fn symbols_that_write_the_same_name_are_written_once() {
+    let mut arena = Arena::builder();
+    let first = arena.push_symbol_with_encoding(b"A".to_vec(), ENCODING_UTF_8).expect("a valid encoding");
+    let second = arena.push_symbol_with_encoding(b"A".to_vec(), ENCODING_US_ASCII).expect("a valid encoding");
+    assert!(arena.set_encoding(second, ENCODING_ASCII_8BIT));
+    let root = arena.push_array(&[first, second]).expect("an array");
+    assert!(arena.set_root(root));
+
+    let dumped = dump(&arena);
+    let reloaded = load(&dumped).expect("the dump loads");
+    assert_eq!(dump(&reloaded), dumped);
 }

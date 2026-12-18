@@ -29,7 +29,7 @@ env:
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
   # A missing Ruby fails the fixture and matrix tests. Jobs without the old Rubies opt out of them here; the Ruby jobs override it.
   MARSHAL_SKIP_RUBIES: "1.8.1,1.8.7,1.9.2,1.9.3,2.7,3.3,3.4,matrix"
-  RUSTFLAGS: -Ctarget-cpu=native
+  RUSTFLAGS: -Ctarget-cpu=x86-64-v3
 
 jobs:
   fuzz:
