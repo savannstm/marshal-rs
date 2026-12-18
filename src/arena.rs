@@ -264,15 +264,12 @@ impl<'a> Arena<'a> {
 
     /// Why Ruby 1.9 and later cannot take `value` as the value of an `encoding` instance variable, which they look up
     /// as a C string, whatever it is on. A string must have no NUL; a value Ruby has no `to_str` for fails. Whether the
-    /// class of an object, a subclass, an extended value or a `_load`/`marshal_load` result has one is not known here.
+    /// class of an object or a `_load`/`marshal_load` result has one is not known here.
     pub(crate) fn encoding_name_refusal(&self, value: ValueId) -> Option<&'static str> {
         let node = self.node(value);
-        let classless = !node.flags.intersects(
-            Flags::WRAPPER
-                .with(Flags::USER_CLASS)
-                .with(Flags::EXTENDED)
-                .with(Flags::USER_DEFINED),
-        );
+        // Extension and user-class tags are applied when the value is complete, after its instance variables were
+        // read, so they cannot decide a refusal: a dump would then read back differently. Such values are refused too.
+        let classless = !node.flags.intersects(Flags::WRAPPER.with(Flags::USER_DEFINED));
         match node.kind {
             // The bytes of a `_dump` value become the name too, if it tags a string.
             Kind::Bytes | Kind::Str if !node.flags.intersects(Flags::WRAPPER) => self
@@ -884,13 +881,12 @@ impl Arena<'_> {
         let mut bytes = text.clone();
         bytes.push(0);
         bytes.extend_from_slice(mantissa);
-        // An envelope does not say which Ruby read the float, and they differ in where a number ends.
-        let value = [self.version.unwrap_or_default(), RubyVersion::V1_9_2, RubyVersion::V3_3]
-            .into_iter()
-            .find_map(|version| {
-                let (value, tail) = crate::float::parse(&bytes, version);
-                tail.map(|_| value)
-            })?;
+        // An envelope does not say which Ruby read the float, and they differ in where a number ends. The dump is read
+        // back as `version`, so only a float that `version` reads with the same tail is kept: otherwise the dump would
+        // change on the next load, and a mantissa only an older Ruby takes is refused.
+        let version = self.version.unwrap_or_default();
+        let (value, tail) = crate::float::parse(&bytes, version);
+        tail?;
         Some(self.push_float_value(value, Some(Cow::Owned(text)), Some(Cow::Owned(mantissa.to_vec()))))
     }
 

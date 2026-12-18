@@ -359,15 +359,18 @@ fn envelope_flag_and_field_combinations_are_validated() {
     }
 }
 
-/// Ruby 1.9 reads `0X` as a whole number, so a mantissa follows it there and on no later Ruby.
+/// Ruby 1.9 reads `0X` as a whole number, so a mantissa follows it there and on no later Ruby. The envelope has no
+/// version, so it refuses such a float: the dump would not read back the same on the default Ruby.
 #[test]
-fn a_mantissa_only_an_older_ruby_takes_survives_the_envelope() {
+fn a_mantissa_only_an_older_ruby_takes_is_refused_by_the_envelope() {
     let bytes = b"\x04\x08f\x0d0X\x00\x80\xff\xffom";
     let arena = marshal_rs::load_as(bytes, marshal_rs::RubyVersion::V1_9_2).expect("loads");
 
     let json = serde_json::to_string(&arena).expect("serializes");
-    let back: marshal_rs::Arena<'static> = serde_json::from_str(&json).expect("reads its own JSON");
+    assert!(serde_json::from_str::<marshal_rs::Arena<'static>>(&json).is_err());
 
+    let dumped = marshal_rs::dump(&arena);
+    let back = marshal_rs::load_as(&dumped, marshal_rs::RubyVersion::V1_9_2).expect("loads");
     assert_eq!(marshal_rs::dump(&back), bytes);
 }
 

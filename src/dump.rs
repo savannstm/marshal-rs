@@ -119,10 +119,12 @@ impl<'r> Dumper<'_, 'r, '_> {
         *slot = idx;
         let arena = self.arena;
         let bytes = arena.symbol_bytes(sym);
-        // A symbol's encoding is written as a `TYPE_IVAR` wrapper, or bare when it has none.
+        // A symbol's encoding is written as a `TYPE_IVAR` wrapper, or bare when it has none. Ruby 1.8 has no
+        // wrapper, and refuses one on a name, so a 1.8 arena writes every symbol bare.
         let encoding = arena.symbol_encoding(sym);
-        let tagged = encoding != crate::encoding::ENCODING_ASCII_8BIT;
-        let wrapped = tagged || arena.symbol_wrapped(sym);
+        let legacy = arena.version().is_some_and(crate::wire::RubyVersion::is_1_8);
+        let tagged = !legacy && encoding != crate::encoding::ENCODING_ASCII_8BIT;
+        let wrapped = !legacy && (tagged || arena.symbol_wrapped(sym));
         if wrapped {
             let _ = self.writer.write_ivar_wrap_tag();
         }

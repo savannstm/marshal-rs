@@ -52,6 +52,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang' }}
+      CXX: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang++' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -316,6 +319,9 @@ jobs:
   ruby-windows:
     name: Ruby 1.8.1, 1.8.7, 1.9.2, 1.9.3, 2.7.8, 3.3.13 and 3.4.12 (Windows)
     runs-on: windows-2025
+    env:
+      CC: cl
+      CXX: cl
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -497,6 +503,9 @@ jobs:
   python-wheels:
     name: CPython abi3 wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang' }}
+      CXX: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang++' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -549,6 +558,9 @@ jobs:
     name: CPython ${{ matrix.python }} (${{ matrix.os }})
     needs: python-wheels
     runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang' }}
+      CXX: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang++' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -586,6 +598,9 @@ jobs:
   dist:
     name: C library (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang' }}
+      CXX: ${{ startsWith(matrix.os, 'windows') && 'cl' || 'clang++' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false

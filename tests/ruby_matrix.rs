@@ -208,6 +208,10 @@ fn convert_to_writes_what_the_target_ruby_writes() {
             if ruby.msvcrt && name == "text_floats.bin" {
                 continue;
             }
+            // The 1.8.7-p374 build marshals 2**70 as the fixnum 0, so its text_integers is not compared.
+            if ruby.version == Version(1, 8, 7) && name == "text_integers.bin" {
+                continue;
+            }
             let theirs = fs::read(&path).unwrap();
             let ours = fs::read(newest_dir.join(&name)).unwrap();
             let untagged = (ruby.version < Version(1, 9, 0)).then_some(&b"UTF-8"[..]);
