@@ -25,6 +25,7 @@
 - Dumping an arena loaded as Ruby 1.8 writes symbols without encoding wrappers, so the dump loads again as 1.8.
 - A non-string `encoding` instance variable, including on an extended or subclassed value, is refused on load, so the dump loads back the same way.
 - An envelope float that only Ruby 1.9.2 reads as a whole number is refused, so the dump loads back the same way.
+- On a versioned arena, the builder refuses what Ruby could not load back: a `_dump` or `marshal_dump` value as an `encoding` instance variable, and from Ruby 2.7 a second instance variable on a class or module reference (a repeated one now replaces the first).
 - Reading a value inside a cycle of `marshal_dump`/`_dump_data` wrappers took time proportional to the number of wrappers in the arena; it now takes time proportional to the cycle.
 - `Reader::resume` now returns an error instead of panicking when its state does not fit the buffer.
 - Retagging a non-ASCII symbol to `ASCII-8BIT` on a Ruby 1.9 arena now wraps it in an empty `TYPE_IVAR` so Ruby 1.9 and `load_as` can read the dumped stream.

@@ -292,6 +292,18 @@ impl<'a> Arena<'a> {
         self.ivar_refusal_on(version, self.node(target), name, value)
     }
 
+    /// [`Arena::ivar_refusal_on`] for the builder, which also refuses a `_dump` or `marshal_dump` value as an encoding
+    /// name: it can cycle back into its own instance variables, which the dump writes as nil.
+    fn builder_ivar_refusal(&self, version: RubyVersion, node: &Node, name: &[u8], value: ValueId) -> bool {
+        self.ivar_refusal_on(version, node, name, value).is_some()
+            || (!version.is_1_8()
+                && name == b"encoding"
+                && self
+                    .node(value)
+                    .flags
+                    .intersects(Flags::USER_DEFINED.with(Flags::WRAPPER)))
+    }
+
     /// [`Arena::ivar_refusal`] for a `node` that may not be in the arena yet.
     fn ivar_refusal_on(&self, version: RubyVersion, node: &Node, name: &[u8], value: ValueId) -> Option<&'static str> {
         let value_node = self.node(value);
@@ -1176,7 +1188,7 @@ impl Arena<'_> {
             let node = Node::new(kind);
             if members
                 .iter()
-                .any(|(name, id)| self.ivar_refusal_on(version, &node, name, *id).is_some())
+                .any(|(name, id)| self.builder_ivar_refusal(version, &node, name, *id))
             {
                 return None;
             }
@@ -1433,6 +1445,14 @@ impl Arena<'_> {
         if class.is_empty() || !self.can_set_user_defined(id) {
             return false;
         }
+        // The dump of a `_dump` value inside its own instance variables is nil, which is no encoding name.
+        if self.version.is_some_and(|version| !version.is_1_8())
+            && (self.extra_ivars.iter().map(|ivar| (ivar.1, ivar.2)))
+                .chain(self.members.iter().copied())
+                .any(|(name, value)| value == id && self.symbol_bytes(name) == b"encoding")
+        {
+            return false;
+        }
         let sym = self.intern_symbol(Cow::Owned(class));
         self.set_user_defined_sym(id, sym)
     }
@@ -1506,7 +1526,7 @@ impl Arena<'_> {
         }
         let node = self.nodes[target as usize];
         if let Some(version) = self.version {
-            if self.ivar_refusal(version, target, name, value).is_some() {
+            if self.builder_ivar_refusal(version, &node, name, value) {
                 return false;
             }
             // A class or module reference takes one encoding on 3.3 and later, which a new `E` replaces.
@@ -1586,8 +1606,11 @@ impl Arena<'_> {
 
     pub(crate) fn insert_extra_ivar(&mut self, target: ValueId, sym: SymId, value: ValueId) {
         let kind = self.nodes[target as usize].kind;
-        // `push_class`/`push_module` already tag a non-ASCII path UTF-8; an `E` given later replaces that tag.
-        if matches!(kind, Kind::Class | Kind::Module) && self.symbol_bytes(sym) == b"E" {
+        // `push_class`/`push_module` already tag a non-ASCII path UTF-8; an `E` given later replaces that tag. From 2.7 a
+        // reference takes one tag at most, so a repeat of any tag replaces too.
+        if matches!(kind, Kind::Class | Kind::Module)
+            && (self.symbol_bytes(sym) == b"E" || self.version.is_some_and(|version| version >= RubyVersion::V2_7))
+        {
             let lo = self.extra_ivars.partition_point(|e| e.0 < target);
             let hi = self.extra_ivars.partition_point(|e| e.0 <= target);
             if let Some(existing) = self.extra_ivars[lo..hi].iter_mut().find(|e| e.1 == sym) {
@@ -1713,10 +1736,18 @@ impl Arena<'_> {
     /// Repoints `id`'s member `name` at `new_value`, returning the id it replaced. Never adds a member.
     pub fn set_member_value(&mut self, id: ValueId, name: &[u8], new_value: ValueId) -> Option<ValueId> {
         let idx = self.member_index(id, name)?;
-        if !self.contains(new_value) {
+        if !self.contains(new_value) || self.member_refusal(id, name, new_value) {
             return None;
         }
         Some(core::mem::replace(&mut self.members[idx].1, new_value))
+    }
+
+    /// Whether the version of this arena refuses `value` as the instance variable `name` of the object `id`.
+    fn member_refusal(&self, id: ValueId, name: &[u8], value: ValueId) -> bool {
+        let id = self.resolve(id);
+        self.version.is_some_and(|version| {
+            self.node(id).kind == Kind::Object && self.builder_ivar_refusal(version, self.node(id), name, value)
+        })
     }
 
     /// Pushes `text` as a fresh UTF-8 string and overwrites `id`'s `name`
@@ -1737,6 +1768,13 @@ impl Arena<'_> {
     /// to reference it. See [`Arena::set_member_value`].
     pub fn set_member_symbol(&mut self, id: ValueId, name: &[u8], bytes: Vec<u8>) -> Option<ValueId> {
         let idx = self.member_index(id, name)?;
+        // A symbol is never an encoding name, whichever one it is.
+        if name == b"encoding"
+            && self.node(self.resolve(id)).kind == Kind::Object
+            && self.version.is_some_and(|version| !version.is_1_8())
+        {
+            return None;
+        }
         Some(self.swap_member(idx, |arena| arena.push_symbol(bytes)))
     }
 

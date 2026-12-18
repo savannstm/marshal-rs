@@ -50,13 +50,16 @@ pub fn dump_into(arena: &Arena<'_>, out: &mut Vec<u8>) {
     dumper.write_value(arena.root());
 }
 
+/// A symbol as written: its bytes, encoding, custom encoding name and whether it has a `TYPE_IVAR` wrapper.
+type SymbolKey<'r> = (&'r [u8], u8, Option<&'r [u8]>, bool);
+
 struct Dumper<'o, 'r, 'a> {
     writer: Writer<&'o mut Vec<u8>>,
     arena: &'r Arena<'a>,
     sym_link: Vec<u32>,
-    /// Table index of each symbol as written, by its bytes, encoding, custom encoding and wrapper: two arena
-    /// symbols that write the same bytes are one symbol, so the repeat is a link.
-    symbol_links: BTreeMap<(&'r [u8], u8, Option<&'r [u8]>, bool), u32>,
+    /// Table index of each symbol as written: two arena symbols that write the same bytes are one symbol, so the
+    /// repeat is a link.
+    symbol_links: BTreeMap<SymbolKey<'r>, u32>,
     obj_link: Vec<u32>,
     next_sym: u32,
     next_obj: u32,
@@ -429,17 +432,24 @@ impl<'r> Dumper<'_, 'r, '_> {
 
     /// Writes a fixed ASCII symbol (`E`, `encoding`), sharing the arena's own `SymId` when present so both uses
     /// deduplicate to one symbol-table slot, or falling back to a small local cache otherwise.
-    fn write_fixed_symbol(&mut self, slot: usize, name: &[u8]) {
+    fn write_fixed_symbol(&mut self, slot: usize, name: &'static [u8]) {
         if let Some(sym) = self.fixed_syms[slot] {
             self.write_symbol_ref(sym);
             return;
         }
         if self.fixed_symbol_links[slot] == u32::MAX {
-            self.fixed_symbol_links[slot] = self.next_sym;
-            self.next_sym += 1;
-            let _ = self.writer.write_symbol_new(name);
-        } else {
-            let _ = self.writer.write_symbol_link(self.fixed_symbol_links[slot]);
+            // An arena symbol that writes bare as this name, as every symbol of a 1.8 arena does, is the same one.
+            let key = (name, crate::encoding::ENCODING_ASCII_8BIT, None, false);
+            if let Some(&idx) = self.symbol_links.get(&key) {
+                self.fixed_symbol_links[slot] = idx;
+            } else {
+                self.fixed_symbol_links[slot] = self.next_sym;
+                self.symbol_links.insert(key, self.next_sym);
+                self.next_sym += 1;
+                let _ = self.writer.write_symbol_new(name);
+                return;
+            }
         }
+        let _ = self.writer.write_symbol_link(self.fixed_symbol_links[slot]);
     }
 }

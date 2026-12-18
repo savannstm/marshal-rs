@@ -229,6 +229,8 @@ fn many(data: &[u8], version: Option<u32>) {
 /// loads and dumps to the same bytes.
 fn mutate(data: &[u8]) {
     let version = (data.first().copied().unwrap_or(0) % 9).checked_sub(1).map(u32::from);
+    // Stable takes no `extern "C" fn` item where a closure is expected, which nightly clippy suggests.
+    #[allow(clippy::redundant_closure)]
     let arena = version.map_or_else(|| mrs_arena_new(), |version| mrs_arena_new_as(version));
     // SAFETY: just returned, non-null, and only used here until it is freed below.
     let built = unsafe { &mut *arena };

@@ -49,6 +49,7 @@ fn doubling_arrays(levels: u8) -> Vec<u8> {
     bytes
 }
 
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 #[test]
 fn deep_input_dumps_without_overflowing_the_stack() {
     let bytes = nested_arrays(200_000);
@@ -64,6 +65,7 @@ fn cyclic_input_dumps_back_to_itself() {
 }
 
 #[cfg(feature = "serde")]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 #[test]
 fn deep_input_does_not_serialize_into_a_stack_overflow() {
     let bytes = nested_arrays(200_000);
