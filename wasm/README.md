@@ -4,7 +4,7 @@ WebAssembly bindings for [`marshal-rs`](..).
 
 ## Installation
 
-For browsers, extract `marshal-rs-wasm.tar.gz` from [Releases](https://github.com/savannstm/marshal-rs/releases/latest) into `wasm/pkg/`. To build either target from the repository root, use [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
+For browsers, extract `marshal-rs-web-wasm32-unknown-unknown.tar.gz` from [Releases](https://github.com/savannstm/marshal-rs/releases/latest) into `wasm/pkg/`. To build either target from the repository root, use [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
 
 ```sh
 wasm-pack build wasm --release --target web

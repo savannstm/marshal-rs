@@ -4,7 +4,7 @@ C bindings for [`marshal-rs`](..).
 
 ## Installation
 
-Download the `std` or `nostd` archive for your platform (`marshal-rs-<target>-<std|nostd>.tar.gz`) from [Releases](https://github.com/savannstm/marshal-rs/releases/latest), or install from the repository root with [cargo-c](https://github.com/lu-zero/cargo-c).
+Download the `std` or `nostd` archive for your platform (`marshal-rs-<std|nostd>-<target>.tar.gz`) from [Releases](https://github.com/savannstm/marshal-rs/releases/latest), or install from the repository root with [cargo-c](https://github.com/lu-zero/cargo-c).
 
 ```sh
 cargo cinstall --release -p marshal-rs-capi --prefix=/usr/local

@@ -385,6 +385,7 @@ fn nested_name_objects_are_rejected() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 fn linked_float_mantissa_tail_counts_against_serialization_budget() {
     let mut arena = Arena::builder();
     let mut text = b"1.5\0".to_vec();

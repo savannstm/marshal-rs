@@ -4,9 +4,9 @@
 
 Ports:
 
-- [C API](capi/README.md) ([C17 example](capi/README.md#getting-started)).
-- [WASM](wasm/README.md) ([browser and Node.js examples](wasm/README.md#getting-started)).
-- [Python](python/README.md) ([Python 3.10 example](python/README.md#getting-started)).
+- [C API](capi/README.md) ([C17 example](capi/README.md#usage)).
+- [WASM](wasm/README.md) ([browser and Node.js examples](wasm/README.md#usage)).
+- [Python](python/README.md) ([Python 3.10 example](python/README.md#usage)).
 
 ## Installation
 

@@ -15,6 +15,8 @@
 
 ### Changed
 
+- Release archives now use `marshal-rs-<std|nostd>-<target>.tar.gz` for C and `marshal-rs-web-wasm32-unknown-unknown.tar.gz` for WebAssembly.
+
 - `Writer` avoids quadratic copying on partial sink writes.
 - `load` no longer takes quadratic time on a string that renames a custom encoding many times, nor `Arena::convert_to` on large arenas.
 - `serde` envelopes now write a bignum over `MAX_CONVERTIBLE_BYTES` as a sign byte and its magnitude in binary, instead of failing.
@@ -22,6 +24,7 @@
 
 ### Fixed
 
+- Fixed the links to the C, WebAssembly and Python examples.
 - Dumping an arena loaded as Ruby 1.8 writes symbols without encoding wrappers, so the dump loads again as 1.8.
 - A non-string `encoding` instance variable, including on an extended or subclassed value, is refused on load, so the dump loads back the same way.
 - An envelope float that only Ruby 1.9.2 reads as a whole number is refused, so the dump loads back the same way.
@@ -129,6 +132,7 @@
 
 ### Fixed
 
+- Fixed the links to the C, WebAssembly and Python examples.
 - Fixed loading a hash subclass that compares by identity, as Ruby 3.3+ writes it, which failed.
 - Fixed saving dropping the empty instance-variable wrappers Ruby 1.8 and 1.9 write around some `marshal_dump` values and binary symbols.
 - Fixed an `E` or `encoding` instance variable with an unexpected value being changed or dropped on save.

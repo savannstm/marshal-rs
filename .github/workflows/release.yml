@@ -55,11 +55,11 @@ jobs:
 
           | Asset | Contents |
           | --- | --- |
-          | `marshal-rs-x86_64-unknown-linux-gnu-std.tar.gz` | Linux x86_64 C library with `std`: `libmarshal_rs.so`, `libmarshal_rs.a`, `include/marshal-rs/marshal-rs.h` |
-          | `marshal-rs-x86_64-unknown-linux-gnu-nostd.tar.gz` | The same C library without `std`; the host supplies the allocator (see the C README) |
-          | `marshal-rs-x86_64-pc-windows-msvc-std.tar.gz` | Windows x86_64 C library with `std`: `marshal_rs.dll`, `marshal_rs.dll.lib` (import library), `marshal_rs.lib` (static), `marshal_rs.pdb`, header |
-          | `marshal-rs-x86_64-pc-windows-msvc-nostd.tar.gz` | The same Windows C library without `std`; the host supplies the allocator |
-          | `marshal-rs-wasm.tar.gz` | WASM package, `--target web` |
+          | `marshal-rs-std-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 C library with `std`: `libmarshal_rs.so`, `libmarshal_rs.a`, `include/marshal-rs/marshal-rs.h` |
+          | `marshal-rs-nostd-x86_64-unknown-linux-gnu.tar.gz` | The same C library without `std`; the host supplies the allocator (see the C README) |
+          | `marshal-rs-std-x86_64-pc-windows-msvc.tar.gz` | Windows x86_64 C library with `std`: `marshal_rs.dll`, `marshal_rs.dll.lib` (import library), `marshal_rs.lib` (static), `marshal_rs.pdb`, header |
+          | `marshal-rs-nostd-x86_64-pc-windows-msvc.tar.gz` | The same Windows C library without `std`; the host supplies the allocator |
+          | `marshal-rs-web-wasm32-unknown-unknown.tar.gz` | WASM package, `--target web` |
           | `*-cp310-abi3-win_amd64.whl` | Standard CPython 3.10+, Windows x86-64 |
           | `*-cp310-abi3-manylinux_2_28_x86_64.whl` | Standard CPython 3.10+, Linux x86-64 with glibc 2.28+ |
           | `*-cp310-abi3-musllinux_1_2_x86_64.whl` | Standard CPython 3.10+, Linux x86-64 with musl 1.2+ |
