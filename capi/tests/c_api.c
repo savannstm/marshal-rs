@@ -382,10 +382,23 @@ static int test_real_fixture(const char* path) {
         fprintf(stderr, "could not open %s\n", path);
         return 1;
     }
-    fseek(file, 0, SEEK_END);
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fprintf(stderr, "fseek failed on %s\n", path);
+        fclose(file);
+        return 1;
+    }
     long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    uint8_t* buf = malloc((size_t)size);
+    if (size < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "could not size %s\n", path);
+        fclose(file);
+        return 1;
+    }
+    uint8_t* buf = malloc((size_t)size + 1);
+    if (!buf) {
+        fprintf(stderr, "out of memory reading %s\n", path);
+        fclose(file);
+        return 1;
+    }
     if (fread(buf, 1, (size_t)size, file) != (size_t)size) {
         fprintf(stderr, "short read on %s\n", path);
         free(buf);
@@ -416,8 +429,61 @@ static int test_real_fixture(const char* path) {
     return 0;
 }
 
+static void test_tokens_and_versions(void) {
+    /* Streaming token reader and writer round-trip */
+    const uint8_t stream[] = { 0x04, 0x08, '[', 0x07, 'i', 0x06, ':', 0x06, 'a' };
+    MrsError err = MRS_ERROR_OK;
+    MrsReader* reader = mrs_reader_new(stream, sizeof(stream), &err);
+    CHECK(reader != NULL && err == MRS_ERROR_OK);
+    uint8_t out_buf[32];
+    MrsWriter writer = { out_buf, sizeof(out_buf), 0 };
+    MrsToken token;
+    CHECK(mrs_write_header(&writer));
+    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_KIND_ARRAY && token.count == 2);
+    CHECK(mrs_write_array_header(&writer, token.count));
+    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_KIND_FIXNUM && token.value == 1);
+    CHECK(mrs_write_fixnum(&writer, token.value));
+    CHECK(mrs_reader_next(reader, &token) && token.kind == MRS_TOKEN_KIND_SYMBOL && token.data_len == 1);
+    CHECK(mrs_write_symbol(&writer, token.data, token.data_len));
+    CHECK(!mrs_reader_next(reader, &token));
+    CHECK(mrs_reader_error(reader) == MRS_ERROR_UNEXPECTED_EOF);
+    CHECK(writer.len == sizeof(stream) && memcmp(out_buf, stream, sizeof(stream)) == 0);
+    /* Oversized length must be refused */
+    CHECK(!mrs_write_array_header(&writer, 0x80000000u));
+    CHECK(!mrs_write_string(&writer, NULL, 1));
+    mrs_reader_free(reader);
+
+    /* Versioned builder, load_as, and convert_to */
+    const uint8_t v18_str[] = { 0x04, 0x08, '"', 0x07, 0xc3, 0xa9 };
+    MrsLoadError lerr = { MRS_ERROR_OK, 0 };
+    MrsArena* arena = mrs_load_as(v18_str, sizeof(v18_str), MRS_RUBY_VERSION_V1_8_7, &lerr);
+    CHECK(arena != NULL && lerr.code == MRS_ERROR_OK);
+    CHECK(mrs_convert_to(arena, MRS_RUBY_VERSION_V4_0, (const uint8_t*)"UTF-8", 5, NULL, NULL, NULL));
+    uint8_t enc_id = 0;
+    CHECK(mrs_encoding_id(arena, mrs_root(arena), &enc_id) && enc_id == MRS_ENCODING_UTF_8);
+    mrs_arena_free(arena);
+
+    MrsArena* built = mrs_arena_new_as(MRS_RUBY_VERSION_V1_9_2);
+    CHECK(built != NULL);
+    MrsValueId flt = mrs_push_f64(built, 1.5);
+    CHECK(mrs_set_root(built, flt));
+    CHECK(mrs_set_mantissa_bytes(built, MRS_MANTISSA_NEVER));
+    mrs_arena_free(built);
+
+    /* Null handles and null+nonzero length must not crash */
+    CHECK(mrs_root(NULL) == MRS_VALUE_ID_NONE);
+    CHECK(mrs_kind(NULL, 0) == MRS_KIND_INVALID);
+    size_t dlen = 0;
+    CHECK(mrs_dump(NULL, &dlen) == NULL);
+    CHECK(mrs_load(NULL, 1, &err) == NULL && err == MRS_ERROR_INVALID_HEADER);
+}
+
 int main(int argc, char** argv) {
-    mrs_set_allocator(tracked_alloc, tracked_free);
+    CHECK(!mrs_set_allocator(NULL, NULL));
+    CHECK(!mrs_set_allocator(tracked_alloc, NULL));
+    CHECK(!mrs_set_allocator(NULL, tracked_free));
+    CHECK(mrs_set_allocator(tracked_alloc, tracked_free));
+    CHECK(!mrs_set_allocator(tracked_alloc, tracked_free));
 
     test_scalars_and_invalid_input();
     test_hash_traversal_and_dump_roundtrip();
@@ -427,17 +493,14 @@ int main(int argc, char** argv) {
     test_flags_and_member_lookup();
     test_invalid_ids_are_harmless();
     test_building_and_wrappers();
+    test_tokens_and_versions();
 
     for (int idx = 1; idx < argc; idx++) {
         test_real_fixture(argv[idx]);
     }
 
-#ifdef MRS_TEST_NO_STD
     CHECK(alloc_calls > 0);
     CHECK(alloc_calls == free_calls);
-#else
-    CHECK(alloc_calls == 0 && free_calls == 0);
-#endif
 
     if (failures == 0) {
         printf("all C API checks passed\n");

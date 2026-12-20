@@ -32,7 +32,7 @@ mod base64;
 #[cfg(feature = "serde")]
 pub mod ser;
 
-pub use reader::{FixedSymbolTable, ReadError, Reader, Span, SymbolEncoding, SymbolTable, Token};
+pub use reader::{FixedSymbolTable, ReadError, Reader, ReaderState, Span, SymbolEncoding, SymbolTable, Token};
 pub use wire::{RubyVersion, Tag};
 pub use writer::{Sink, WriteError, Writer};
 
@@ -49,5 +49,7 @@ pub use encoding::{
 };
 #[cfg(feature = "alloc")]
 pub use load::{load, load_as, load_many, load_many_as};
+#[cfg(feature = "alloc")]
+pub use reader::ResumableReader;
 #[cfg(feature = "alloc")]
 pub use value::ValueRef;

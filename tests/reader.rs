@@ -1,5 +1,3 @@
-#![allow(clippy::cast_sign_loss)]
-
 use marshal_rs::{FixedSymbolTable, ReadError, Reader, Span, Token};
 
 // Tests use `FixedSymbolTable` (rather than the `alloc`-only `Vec<Span>`
@@ -15,6 +13,28 @@ fn first_token(bytes: &[u8]) -> Token<'_> {
     let mut slots = symtab!();
     let mut syms = FixedSymbolTable::new(&mut slots);
     Reader::new(bytes, &mut syms).unwrap().next().unwrap()
+}
+
+#[test]
+fn resume_keeps_symbol_metadata_and_version() {
+    let bytes = b"\x04\x08I:\x06x\x06:\x0dencoding\"\x09SJIS;\x00l?\x00";
+    let mut slots = symtab!();
+    let mut syms = FixedSymbolTable::new(&mut slots);
+    let mut reader = Reader::new(bytes, &mut syms).unwrap();
+    reader.set_version(marshal_rs::RubyVersion::V4_0);
+    assert_eq!(reader.next_symbol().unwrap(), b"x");
+    let state = reader.checkpoint();
+    assert!(matches!(
+        Reader::resume(&bytes[..2], &mut syms, &state),
+        Err(ReadError::LengthOverflow)
+    ));
+    let mut resumed = Reader::resume(bytes, &mut syms, &state).unwrap();
+    assert_eq!(
+        resumed.last_symbol_encoding(),
+        marshal_rs::SymbolEncoding::Named(b"SJIS")
+    );
+    assert_eq!(resumed.next_symbol().unwrap(), b"x");
+    assert!(matches!(resumed.next(), Err(ReadError::Unsupported(_))));
 }
 
 #[test]

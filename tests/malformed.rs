@@ -1,5 +1,3 @@
-//! Regression tests for what fuzzing (`fuzz/`) found: hostile input that used to overflow the stack,
-//! hang or panic, and must be an error (or a normal result) instead.
 #![cfg(feature = "alloc")]
 
 #[cfg(feature = "serde")]
@@ -51,6 +49,7 @@ fn doubling_arrays(levels: u8) -> Vec<u8> {
     bytes
 }
 
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 #[test]
 fn deep_input_dumps_without_overflowing_the_stack() {
     let bytes = nested_arrays(200_000);
@@ -66,6 +65,7 @@ fn cyclic_input_dumps_back_to_itself() {
 }
 
 #[cfg(feature = "serde")]
+#[cfg_attr(miri, ignore = "too slow under Miri")]
 #[test]
 fn deep_input_does_not_serialize_into_a_stack_overflow() {
     let bytes = nested_arrays(200_000);
@@ -127,7 +127,7 @@ fn a_custom_encoding_name_is_stored_once() {
                   I:\x06a\x06;\x00@\x07I:\x06b\x06;\x00@\x07";
     let arena = load(bytes).unwrap();
     let mut built = load(bytes).unwrap().into_owned();
-    let again = built.push_symbol_with_encoding_name(b"a".to_vec(), b"Bogus");
+    let again = built.push_symbol_with_encoding_name(b"a".to_vec(), b"Bogus").unwrap();
     for arena in [&arena, &built] {
         let names: Vec<_> = ValueRef::root(arena)
             .array()
@@ -184,10 +184,6 @@ fn comparing_a_cyclic_array_with_itself_terminates() {
 }
 
 /// A bignum of `len` bytes (a whole number of words).
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
 fn bignum_of(len: usize) -> Vec<u8> {
     assert!(len % 2 == 0 && (256..=65535).contains(&(len / 2)));
     let words = (len / 2) as u16;
@@ -491,4 +487,46 @@ fn wrapped_utf8_symbol_keeps_encoding_and_round_trips() {
         Some(marshal_rs::ENCODING_UTF_8)
     );
     assert_eq!(dump(&wrapped_sym), b"\x04\x08I:\x06a\x06:\x06ET");
+}
+
+/// A cycle of `marshal_dump` wrappers amid many other wrappers must cost the cycle's length to read, not the arena's.
+#[cfg_attr(miri, ignore = "too slow under Miri")]
+#[test]
+fn wrapper_cycle_is_cheap_to_read_among_many_wrappers() {
+    const WRAPPERS: usize = 100_000;
+    const LINKS: usize = 100_000;
+    // The array is object 0, `U:A` is 1 and `U:B` is 2; B's body links back to A.
+    let mut bytes = vec![4, 8, b'[', 3];
+    bytes.extend(&u32::try_from(1 + WRAPPERS + LINKS).unwrap().to_le_bytes()[..3]);
+    bytes.extend(b"U:\x06AU:\x06B@\x06");
+    for _ in 0..WRAPPERS {
+        bytes.extend(b"U:\x06C0");
+    }
+    for _ in 0..LINKS {
+        bytes.extend(b"@\x06");
+    }
+    let arena = load(&bytes).unwrap();
+    let start = std::time::Instant::now();
+    let kinds = ValueRef::root(&arena)
+        .array()
+        .fold(0, |count, value| count + usize::from(value.kind() as u8 != u8::MAX));
+    assert_eq!(kinds, 1 + WRAPPERS + LINKS);
+    assert!(
+        start.elapsed().as_secs() < 2,
+        "reading a wrapper cycle took {:?}",
+        start.elapsed()
+    );
+}
+
+/// Ruby 4.0 loads this: a class reference under two `I` wrappers whose one instance variable, `encoding`, holds a string
+/// with an instance variable of its own. The loader once counted that inner one against the class.
+#[test]
+fn a_class_ivar_value_with_its_own_ivar_is_not_counted_against_the_class() {
+    use marshal_rs::{RubyVersion, load_as};
+
+    let mut bytes = HEADER.to_vec();
+    bytes.extend_from_slice(b"IIc\x08Foo\x06:\x0dencodingI\"\x0aUTF-8\x06:\x07@b0\x00");
+    for version in [RubyVersion::V3_3, RubyVersion::V4_0] {
+        assert!(load_as(&bytes, version).is_ok(), "{version:?}");
+    }
 }

@@ -1,5 +1,15 @@
 //! Read cursors over an [`Arena`]. [`ValueRef`] is a `Copy` `(&Arena, ValueId)` pair. It does not implement
 //! `Index` (there is no stored value to borrow from); use [`ValueRef::at`] and [`ValueRef::get`].
+//!
+//! ```
+//! use marshal_rs::{ValueRef, load};
+//!
+//! // Ruby Marshal.dump({ hp: 30 })
+//! let arena = load(b"\x04\x08{\x06:\x07hpi\x23")?;
+//! let hp = ValueRef::root(&arena).lookup_symbol("hp").and_then(|value| value.as_i64());
+//! assert_eq!(hp, Some(30));
+//! # Ok::<(), marshal_rs::ReadError>(())
+//! ```
 
 use crate::{
     arena::{Arena, Flags, Kind, SymId, ValueId, is_member_name},
@@ -110,7 +120,6 @@ impl<'r, 'a> ValueRef<'r, 'a> {
         }
     }
 
-    #[allow(clippy::cast_possible_wrap)]
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
         let node = self.node();
@@ -125,7 +134,6 @@ impl<'r, 'a> ValueRef<'r, 'a> {
                 buf[..bytes.len()].copy_from_slice(bytes);
                 let magnitude = u64::from_le_bytes(buf);
                 if node.flags.contains(Flags::NEGATIVE) {
-                    #[allow(clippy::cast_possible_wrap)]
                     return (magnitude <= 1u64 << 63).then(|| (magnitude as i64).wrapping_neg());
                 }
                 i64::try_from(magnitude).ok()
@@ -185,7 +193,6 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     /// Text of a `Symbol` whose bytes are valid UTF-8, or of a `Str` that is also declared UTF-8 or US-ASCII. For
     /// other encodings, and for `Bytes`, use [`ValueRef::as_bytes`] and transcode yourself.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)] // the encoding id is a byte
     pub fn as_str(&self) -> Option<&'r str> {
         let node = self.node();
         match node.kind {
@@ -206,7 +213,6 @@ impl<'r, 'a> ValueRef<'r, 'a> {
 
     /// The declared encoding id for a `Str`, `Bytes`, `Regexp` or `Symbol`; `None` for other kinds.
     /// Untagged bytes read as `ASCII-8BIT`; an untagged ASCII symbol reads as `US-ASCII`.
-    #[allow(clippy::cast_possible_truncation)]
     #[must_use]
     pub fn encoding_id(&self) -> Option<u8> {
         let node = self.node();
@@ -248,7 +254,6 @@ impl<'r, 'a> ValueRef<'r, 'a> {
     /// A regexp's source pattern and option bits. Its declared encoding (if
     /// any) is available separately via [`ValueRef::encoding_id`]/
     /// [`ValueRef::encoding_name`].
-    #[allow(clippy::cast_possible_truncation)]
     #[must_use]
     pub fn as_regexp(&self) -> Option<(&'r [u8], u8)> {
         let node = self.node();
@@ -523,6 +528,7 @@ fn value_eq(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>) -> bool {
     value_eq_within(a, b, MAX_EQ_DEPTH, &mut { MAX_EQ_STEPS })
 }
 
+#[allow(clippy::float_cmp)]
 fn value_eq_within(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>, depth: usize, steps: &mut usize) -> bool {
     if a.id == b.id && core::ptr::eq(a.arena, b.arena) {
         return true;
@@ -542,7 +548,6 @@ fn value_eq_within(a: ValueRef<'_, '_>, b: ValueRef<'_, '_>, depth: usize, steps
             _ => false,
         },
         // Floats are equal by value (`0.0` and `-0.0` are one key, as in Ruby); the bits also match NaN with NaN.
-        #[allow(clippy::float_cmp)]
         (Kind::Float, Kind::Float) => {
             let (x, y) = (a.node().float_value(), b.node().float_value());
             x == y || x.to_bits() == y.to_bits()

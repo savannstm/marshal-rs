@@ -1,9 +1,9 @@
-# Runs every reproducer on each Ruby given and writes `results.txt` next to this file, grouping the versions that
+# Runs every reproducer on each Ruby given and prints its results to stdout, grouping the versions that
 # answer alike. Run it with a current Ruby and name every interpreter to compare, that one included:
 #
 #   ruby tests/ruby_versions/run.rb <ruby> <ruby> ...
 #
-# `docs/ruby-versions.md` is written from `results.txt`. A full run takes a few minutes.
+# `docs/ruby-versions.md` is written from this output. A full run takes a few minutes.
 
 require "fileutils"
 require "tmpdir"
@@ -174,6 +174,4 @@ sections = [
   ["Float mantissa tails (float_tails.rb)", float_tails],
   ["Loading across versions (cross_dump.rb, cross_load.rb)", cross]
 ]
-File.binwrite(File.join(HERE, "results.txt"),
-              sections.map { |title, lines| "== #{title}\n#{lines.join("\n")}\n" }.join("\n"))
-puts "wrote #{File.join(HERE, 'results.txt')}"
+puts sections.map { |title, lines| "== #{title}\n#{lines.join("\n")}\n" }.join("\n")

@@ -4,7 +4,7 @@ WebAssembly bindings for [`marshal-rs`](..).
 
 ## Installation
 
-For browsers, extract `marshal-rs-wasm.tar.gz` from [Releases](https://github.com/savannstm/marshal-rs/releases/latest) into `wasm/pkg/`. To build either target from the repository root, use [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
+For browsers, extract `marshal-rs-web-wasm32-unknown-unknown.tar.gz` from [Releases](https://github.com/savannstm/marshal-rs/releases/latest) into `wasm/pkg/`. To build either target from the repository root, use [wasm-pack](https://github.com/wasm-bindgen/wasm-pack).
 
 ```sh
 wasm-pack build wasm --release --target web
@@ -13,18 +13,28 @@ wasm-pack build wasm --release --target nodejs --out-dir pkg-node
 
 Serve the web build over HTTP and await its default initializer once before calling the API. The Node.js build initializes on import.
 
-## Getting started
+## Usage
 
 - [Browser](examples/index.html) - Change an integer in a Ruby array and reload the serialized bytes. Run `python -m http.server --bind 127.0.0.1 --directory wasm` and open [the example](http://127.0.0.1:8000/examples/).
-- [Node.js](examples/node.mjs) - Edit a Ruby array and verify the reloaded values. Run `node wasm/examples/node.mjs`.
+- [Node.js](examples/basic.mjs) - Edit a Ruby array and verify the reloaded values. Run `node wasm/examples/basic.mjs`.
 
-## API
+See the [examples](examples/README.md) and [tests](tests/README.md) for commands and required inputs.
 
-`load(bytes, version?)` returns one `MarshalValue`. `loadMany(bytes, version?)` reads concatenated streams into an array. `dump(value, version?, encoding?)` and `dumpMany(values, version?, encoding?)` return a `Uint8Array`. Use a `RubyVersion` string to select compatibility with a specific Ruby release.
+### Edit a Ruby value
 
-Ruby nil, booleans and fixnums map directly to `null`, booleans and numbers. Other values use a `MarshalEnvelope` with a `__type` tag. Arrays store values in `__value`, hashes store ordered key/value pairs there, and objects and structs use `__members`. Preserve class, encoding, flag and default-value fields when editing. A `MarshalName` may be text, raw bytes or a tagged `{ __name, __encoding }` pair.
+`load` returns a tagged object for a Ruby array. Edit its `__value` and pass the object to `dump` for a new byte array. Failures throw a `MarshalError` with a machine-readable `code` and an `offset` when available. `load` throws `unserializable` for a valid stream that has no JS form: an object that refers back to itself, nesting over 256 levels, or a document that shared values expand far beyond the stream. Read such files with `TokenReader`.
 
-Failures throw a `MarshalError` with a `code` and, where available, a byte `offset`.
+### Build and convert objects
+
+Build the same tagged objects that `load` returns. Use `loadMany` and `dumpMany` for multiple roots. See [building an object](examples/builder.mjs) and [tagging strings](examples/encoding.mjs).
+
+For [version conversion](examples/convert.mjs), pass the source version to `load` and the target version and encoding to `dump`. The encoding label describes the existing bytes. It does not transcode them.
+
+### Read a token stream
+
+Read with `TokenReader.next()` and collect the output with `TokenWriter.finish()`. The [token example](examples/tokens.mjs) rewrites an array without building the object graph.
+
+The API is documented on its declarations in the generated `marshal_rs_wasm.d.ts`.
 
 ## License
 

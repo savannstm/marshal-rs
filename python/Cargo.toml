@@ -1,0 +1,23 @@
+[package]
+name = "marshal-rs-python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description.workspace = true
+readme = "README.md"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+marshal-rs = { path = ".." }
+pyo3 = { version = "0.30.1", features = ["abi3-py310", "generate-import-lib"] }
+pythonize = "0.30.0"
+
+[lints]
+workspace = true

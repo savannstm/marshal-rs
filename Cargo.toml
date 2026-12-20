@@ -16,20 +16,17 @@ exclude = [
     "/.github",
     "/.gitignore",
     "/.gitattributes",
-    "/examples",
     "/docs",
-    "/benches",
-    "/tests",
     "/CHANGELOG.md",
     "/rustfmt.toml",
 ]
 
 [workspace]
-members = [".", "capi", "fuzz", "wasm"]
+members = [".", "capi", "fuzz", "python", "wasm"]
 resolver = "3"
 
 [workspace.package]
-version = "5.1.1"
+version = "6.0.0"
 edition = "2024"
 rust-version = "1.85.0"
 authors = ["savannstm <savannstm@gmail.com>"]
@@ -39,6 +36,11 @@ repository = "https://github.com/savannstm/marshal-rs"
 homepage = "https://crates.io/crates/marshal-rs"
 
 [workspace.lints.clippy]
+assert_is_empty = "allow"
+wildcard_imports = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "warn", priority = -1 }
@@ -48,7 +50,7 @@ default = ["std", "serde"]
 # The DOM (Arena, ValueRef, load/dump). Pulls in `alloc`.
 alloc = []
 # std::io-backed I/O. Pulls in `alloc`.
-std = ["alloc"]
+std = ["alloc", "serde?/std"]
 # Streaming Serialize/Deserialize for the arena. Pulls in `alloc`.
 serde = ["alloc", "dep:serde"]
 
@@ -80,11 +82,23 @@ name = "basic"
 required-features = ["alloc"]
 
 [[example]]
+name = "builder"
+required-features = ["alloc"]
+
+[[example]]
+name = "convert"
+required-features = ["alloc"]
+
+[[example]]
+name = "encoding"
+required-features = ["alloc"]
+
+[[example]]
 name = "fixture_check"
 required-features = ["alloc"]
 
 [[example]]
-name = "yaml"
+name = "to_json"
 required-features = ["serde"]
 
 [[bench]]
@@ -103,6 +117,16 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# Cargo warns that `panic` is ignored here, but `-Zbuild-std` otherwise builds the test harness's std against the abort
+# profiles above, which fails.
+[profile.test]
+inherits = "dev"
+panic = "unwind"
+
+[profile.bench]
+inherits = "release"
+panic = "unwind"
 
 # Distributed C libraries: release with `-O2 -g` equivalents (`opt-level = 2`, full debug info).
 [profile.dist]
@@ -124,6 +148,14 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.python-dev]
+inherits = "dev"
+panic = "unwind"
+
+[profile.python-dist]
+inherits = "release"
+panic = "unwind"
 
 [lints]
 workspace = true

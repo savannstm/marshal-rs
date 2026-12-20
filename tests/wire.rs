@@ -1,5 +1,3 @@
-#![allow(clippy::cast_possible_wrap)]
-
 use marshal_rs::wire::{MAJOR_VERSION, MINOR_VERSION, Tag, decode_int, encode_int, packed_int_tail_len};
 
 fn roundtrip(value: i32) {
@@ -33,7 +31,8 @@ fn packed_int_roundtrip() {
     ] {
         roundtrip(value);
     }
-    // Dense around the one-, two- and three-byte boundaries.
+    // Dense around the one-, two- and three-byte boundaries (too slow under Miri).
+    #[cfg(not(miri))]
     for value in -70_000..=70_000 {
         roundtrip(value);
     }

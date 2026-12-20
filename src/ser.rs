@@ -1,53 +1,23 @@
 //! Streaming `serde` `Serialize`/`Deserialize` for [`Arena`].
 //!
-//! Drives the serde `Serializer`/`Deserializer` directly, so any format works, not just JSON.
+//! Any serde format works, not just JSON. An [`Arena`] serializes as is. Use [`Envelope`] to choose how binary
+//! payloads are written ([`BinaryMode`]). Its docs describe the format.
 //!
-//! `Nil`/`True`/`False`/`Fixnum` are bare primitives. Every other value is an object:
-//!
-//! ```json
-//! {"__type": "array", "__class": "MyArray", "__flags": ["user_class"], "__value": [1, 2, 3]}
 //! ```
+//! use marshal_rs::{Arena, load};
 //!
-//! - `__type` (always present): one of `bignum`, `float`,
-//!   `bytes`, `str`, `symbol`, `regexp`, `array`, `hash`, `struct`,
-//!   `object`, `class`, `module`, `user_marshal`, `data` (the last two are
-//!   `marshal_dump` / `_dump_data` wrappers, whose `__value` is the body).
-//! - `__class` (omitted if none): the declared class/module name.
-//! - `__flags` (omitted if empty): any of `old_module`, `user_class`,
-//!   `user_defined`, `identity` (a hash subclass that compares by identity; with `user_class`).
-//! - `__extensions` (omitted if empty): `Module#extend`ed module names.
-//! - `__ivars` (omitted if empty): instance variables besides the encoding,
-//!   as `[name, value]` pairs.
-//! - `__encoding` (`str`/`regexp`/`symbol` only, omitted for the default
-//!   `ASCII-8BIT`, and for a symbol whose tag is the one its bytes get anyway - see
-//!   [`default_symbol_encoding`](crate::encoding::default_symbol_encoding)): the declared encoding's name (e.g. `"UTF-8"`,
-//!   `"Shift_JIS"`); nothing is transcoded, so a `str`'s `__value` is exactly
-//!   its original bytes (see [`mod@crate::encoding`]).
-//! - `__value`: the kind-specific payload - a hash's is a JSON array of
-//!   `[key, value]` pairs (not a JSON object: hash keys aren't always
-//!   strings). A `str`'s, `symbol`'s and `class`/`module`'s is plain
-//!   text when its bytes happen to validate as UTF-8 (regardless of
-//!   `__encoding`), or base64 text with `"__base64": true` (raw bytes in
-//!   [`BinaryMode::Bytes`]) otherwise - deserializing accepts either shape.
-//!   A `float`'s is its text, as Ruby writes it (see [`Arena::set_mantissa_bytes`]).
-//!   Nothing is ever validated or replaced. A name (`__class`, `__extensions`,
-//!   `__encoding`, member and ivar names) that is not UTF-8 is written as
-//!   `{"__base64": "..."}` instead of a string.
-//! - `__base64` (input, or output for non-UTF-8 text under [`BinaryMode::Base64`]):
-//!   marks a text `__value` as base64.
-//! - `__members` (struct/object only, instead of `__value`): a JSON array
-//!   of `[name, value]` pairs.
-//! - `__default` (hash only, when present): the hash's default value.
-//! - `mantissa` (`float` only, omitted when empty): the mantissa bytes Ruby 1.9.2 and earlier append to a float's
-//!   text, as an array of bytes. `__value` then holds only the text before the NUL.
-//!
-//! Keys may come in any order. If `__type` is not first the object is buffered before it is read.
-//! Object links and cycles are not preserved: shared structure becomes independent copies.
+//! let arena = load(b"\x04\x08[\x06i\x06")?;
+//! let json = serde_json::to_string(&arena)?;
+//! assert_eq!(json, r#"{"__type":"array","__value":[1]}"#);
+//! let back: Arena<'_> = serde_json::from_str(&json)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::{
     arena::{Arena, Flags, Kind, SymId, ValueId},
     base64, bignum,
     value::ValueRef,
+    wire,
 };
 use alloc::{fmt, string::String, vec::Vec};
 use core::cell::Cell;
@@ -155,6 +125,61 @@ impl<'de> serde::Deserialize<'de> for NameBuf {
     }
 }
 
+/// Rejects byte payloads longer than `i32::MAX`, which Marshal lengths cannot represent.
+fn check_payload_len<E: de::Error>(len: usize) -> Result<(), E> {
+    if i32::try_from(len).is_err() {
+        return Err(de::Error::custom("payload longer than i32::MAX bytes"));
+    }
+    Ok(())
+}
+
+/// Reads a [`BareName`] back without recursion: string, bytes, byte array, or `{"__base64": ...}`.
+struct BareNameBuf(Vec<u8>);
+
+impl<'de> serde::Deserialize<'de> for BareNameBuf {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(BareNameVisitor)
+    }
+}
+
+struct BareNameVisitor;
+impl<'de> Visitor<'de> for BareNameVisitor {
+    type Value = BareNameBuf;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a name: a string, {{\"__base64\": ...}} or an array of bytes")
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<BareNameBuf, E> {
+        check_payload_len(v.len())?;
+        Ok(BareNameBuf(v.as_bytes().to_vec()))
+    }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<BareNameBuf, E> {
+        check_payload_len(v.len())?;
+        Ok(BareNameBuf(v.into_bytes()))
+    }
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<BareNameBuf, E> {
+        check_payload_len(v.len())?;
+        Ok(BareNameBuf(v.to_vec()))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<BareNameBuf, A::Error> {
+        BytesVisitor.visit_seq(seq).map(BareNameBuf)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<BareNameBuf, A::Error> {
+        const SHAPE: &str = "a bare name object has only \"__base64\"";
+        let mut bytes = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "__base64" && bytes.is_none() {
+                let decoded =
+                    base64::decode(&map.next_value::<String>()?).ok_or_else(|| de::Error::custom("invalid base64"))?;
+                check_payload_len(decoded.len())?;
+                bytes = Some(decoded);
+            } else {
+                return Err(de::Error::custom(SHAPE));
+            }
+        }
+        bytes.map(BareNameBuf).ok_or_else(|| de::Error::custom(SHAPE))
+    }
+}
+
 struct NameVisitor;
 impl<'de> Visitor<'de> for NameVisitor {
     type Value = NameBuf;
@@ -162,12 +187,15 @@ impl<'de> Visitor<'de> for NameVisitor {
         write!(f, "a name: a string, {{\"__base64\": ...}} or an array of bytes")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<NameBuf, E> {
+        check_payload_len(v.len())?;
         Ok(NameBuf::bare(v.as_bytes().to_vec()))
     }
     fn visit_string<E: de::Error>(self, v: String) -> Result<NameBuf, E> {
+        check_payload_len(v.len())?;
         Ok(NameBuf::bare(v.into_bytes()))
     }
     fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<NameBuf, E> {
+        check_payload_len(v.len())?;
         Ok(NameBuf::bare(v.to_vec()))
     }
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<NameBuf, A::Error> {
@@ -180,13 +208,13 @@ impl<'de> Visitor<'de> for NameVisitor {
         while let Some(key) = map.next_key::<String>()? {
             match (key.as_str(), bytes.is_some(), encoding.is_some()) {
                 ("__base64", false, _) => {
-                    bytes = Some(
-                        base64::decode(&map.next_value::<String>()?)
-                            .ok_or_else(|| de::Error::custom("invalid base64"))?,
-                    );
+                    let decoded = base64::decode(&map.next_value::<String>()?)
+                        .ok_or_else(|| de::Error::custom("invalid base64"))?;
+                    check_payload_len(decoded.len())?;
+                    bytes = Some(decoded);
                 }
-                ("__name", false, _) => bytes = Some(map.next_value::<NameBuf>()?.bytes),
-                ("__encoding", _, false) => encoding = Some(map.next_value::<NameBuf>()?.bytes),
+                ("__name", false, _) => bytes = Some(map.next_value::<BareNameBuf>()?.0),
+                ("__encoding", _, false) => encoding = Some(map.next_value::<BareNameBuf>()?.0),
                 _ => return Err(de::Error::custom(SHAPE)),
             }
         }
@@ -216,6 +244,9 @@ fn flag_names(v: ValueRef<'_, '_>) -> Vec<&'static str> {
 
 /// Maximum envelope nesting, in either direction. Serialization and deserialization both recurse,
 /// and a cyclic link would otherwise never stop.
+///
+/// Release builds reach this depth on a 1 MiB stack. Debug builds may need 2 MiB, more than the main thread has on
+/// Windows.
 pub const MAX_NESTING: usize = 256;
 
 /// Levels of arrays and maps one envelope level takes at most: the object, its list and a pair in the list.
@@ -288,6 +319,55 @@ pub enum BinaryMode {
 
 /// An [`Arena`] to serialize with a choice of [`BinaryMode`]; plain `Arena` serialization uses
 /// [`BinaryMode::Base64`]. Deserializing accepts either form, whichever was used to write it.
+///
+/// `Nil`/`True`/`False`/`Fixnum` are bare primitives. Every other value is an object:
+///
+/// ```json
+/// {"__type": "array", "__class": "MyArray", "__flags": ["user_class"], "__value": [1, 2, 3]}
+/// ```
+///
+/// - `__type` (always present): one of `bignum`, `float`,
+///   `bytes`, `str`, `symbol`, `regexp`, `array`, `hash`, `struct`,
+///   `object`, `class`, `module`, `user_marshal`, `data` (the last two are
+///   `marshal_dump` / `_dump_data` wrappers, whose `__value` is the body).
+/// - `__class` (omitted if none): the declared class/module name.
+/// - `__flags` (omitted if empty): any of `old_module`, `user_class`,
+///   `user_defined`, `identity` (a hash subclass that compares by identity; with `user_class`).
+/// - `__extensions` (omitted if empty): `Module#extend`ed module names.
+/// - `__ivars` (omitted if empty): instance variables besides the encoding,
+///   as `[name, value]` pairs.
+/// - `__encoding` (`str`/`regexp`/`symbol` only, omitted for the default
+///   `ASCII-8BIT`, and for a symbol whose tag is the one its bytes get anyway - see
+///   [`default_symbol_encoding`](crate::encoding::default_symbol_encoding)): the declared encoding's name (e.g. `"UTF-8"`,
+///   `"Shift_JIS"`); nothing is transcoded, so a `str`'s `__value` is exactly
+///   its original bytes (see [`mod@crate::encoding`]).
+/// - `__value`: the kind-specific payload - a hash's is a JSON array of
+///   `[key, value]` pairs (not a JSON object: hash keys aren't always
+///   strings). A `str`'s, `symbol`'s and `class`/`module`'s is plain
+///   text when its bytes happen to validate as UTF-8 (regardless of
+///   `__encoding`), or base64 text with `"__base64": true` (raw bytes in
+///   [`BinaryMode::Bytes`]) otherwise - deserializing accepts either shape.
+///   A `bignum`'s is its decimal text, or past [`bignum::MAX_CONVERTIBLE_BYTES`] binary like the above: a sign
+///   byte (`+` or `-`) and the little-endian magnitude.
+///   A `float`'s is its text, as Ruby writes it (see [`Arena::set_mantissa_bytes`]).
+///   Nothing is ever validated or replaced. A name (`__class`, `__extensions`,
+///   `__encoding`, member and ivar names) that is not UTF-8 is written as
+///   `{"__base64": "..."}` instead of a string.
+/// - `__base64` (input, or output for non-UTF-8 text under [`BinaryMode::Base64`]):
+///   marks a text `__value` as base64.
+/// - `__members` (struct/object only, instead of `__value`): a JSON array
+///   of `[name, value]` pairs.
+/// - `__default` (hash only, when present): the hash's default value.
+/// - `mantissa` (`float` only, omitted when empty): the mantissa bytes Ruby 1.9.2 and earlier append to a float's
+///   text, as an array of bytes. `__value` then holds only the text before the NUL.
+///
+/// Keys may come in any order. If `__type` is not first the object is buffered before it is read.
+/// Object links and cycles are not preserved: shared structure becomes independent copies.
+///
+/// Errors: unknown `__flags` or `__` keys; `__class`, `__encoding`, `__default` or `old_module` on a type that can't
+/// have it; empty class or module paths; nesting deeper than [`MAX_NESTING`], reading or writing; and writing a
+/// document that shared values would expand far beyond the arena's size. The envelope carries no Ruby version: use
+/// [`Arena::convert_to`] after reading one to target a Ruby.
 pub struct Envelope<'x, 'a> {
     pub arena: &'x Arena<'a>,
     pub binary: BinaryMode,
@@ -411,7 +491,7 @@ impl<'s, 'r, 'a> Bounded<'s, 'r, 'a> {
 }
 
 impl Serialize for Bounded<'_, '_, '_> {
-    #[allow(clippy::too_many_lines)] // one linear pass over the envelope's keys
+    #[allow(clippy::too_many_lines)]
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let _level = Level::enter(self.budget).map_err(serde::ser::Error::custom)?;
         let value = self.value;
@@ -471,10 +551,24 @@ impl Serialize for Bounded<'_, '_, '_> {
                     .map_err(serde::ser::Error::custom)?;
                 match kind {
                     Kind::Bignum => {
-                        let decimal = value
-                            .as_bigint_decimal()
-                            .ok_or_else(|| serde::ser::Error::custom("bignum too large to convert to decimal"))?;
-                        map.serialize_entry("__value", &decimal)?;
+                        if let Some(decimal) = value.as_bigint_decimal() {
+                            map.serialize_entry("__value", &decimal)?;
+                        } else {
+                            // Too big for the quadratic decimal conversion: the sign byte and magnitude as Marshal
+                            // writes them, as binary.
+                            let (negative, magnitude) = value.as_bignum_bytes().unwrap();
+                            let mut bytes = Vec::with_capacity(magnitude.len() + 1);
+                            bytes.push(if negative {
+                                wire::SIGN_NEGATIVE
+                            } else {
+                                wire::SIGN_POSITIVE
+                            });
+                            bytes.extend_from_slice(magnitude);
+                            self.serialize_binary(&mut map, &bytes)?;
+                            if self.budget.binary == BinaryMode::Base64 {
+                                map.serialize_entry("__base64", &true)?;
+                            }
+                        }
                     }
                     // Binary payloads travel as base64; a byte array costs 3-4 characters per byte in JSON.
                     Kind::Bytes => self.serialize_binary(&mut map, value.as_bytes().unwrap())?,
@@ -488,6 +582,7 @@ impl Serialize for Bounded<'_, '_, '_> {
                         let text = core::str::from_utf8(&text).map_err(serde::ser::Error::custom)?;
                         map.serialize_entry("__value", text)?;
                         if let Some(tail) = tail {
+                            self.budget.charge(tail.len()).map_err(serde::ser::Error::custom)?;
                             map.serialize_entry("mantissa", &*tail)?;
                         }
                     }
@@ -632,7 +727,9 @@ struct ValueVisitor<'x> {
     arena: &'x mut Ctx,
 }
 
+#[derive(Default)]
 enum Payload {
+    #[default]
     None,
     Text(String),
     Bytes(Vec<u8>),
@@ -674,180 +771,230 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         Ok(self.arena.push_fixnum(v))
     }
 
-    #[allow(clippy::too_many_lines)] // one linear pass over the envelope's keys
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ValueId, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<ValueId, A::Error> {
         let arena = self.arena;
         if arena.depth >= MAX_NESTING {
             return Err(de::Error::custom("nested too deeply to deserialize"));
         }
         arena.depth += 1;
-        let result = (|| -> Result<ValueId, A::Error> {
-            let Some(first_key) = map.next_key::<String>()? else {
-                return Err(de::Error::custom("expected a non-empty envelope object"));
-            };
-            if first_key != "__type" {
-                return envelope_out_of_order(arena, first_key, map);
-            }
-            let type_name: String = map.next_value()?;
-
-            let mut class: Option<SymId> = None;
-            let mut old_module = false;
-            let mut user_class = false;
-            let mut user_defined = false;
-            let mut identity = false;
-            let mut extensions: Vec<SymId> = Vec::new();
-            let mut ivars: Vec<(SymId, ValueId)> = Vec::new();
-            let mut payload = Payload::None;
-            let mut default: Option<ValueId> = None;
-            let mut encoding: Option<Vec<u8>> = None;
-            let mut mantissa: Option<Vec<u8>> = None;
-            let mut base64_text = false;
-
-            while let Some(key) = map.next_key::<String>()? {
-                match key.as_str() {
-                    "__class" => {
-                        let name = map.next_value::<NameBuf>()?;
-                        class = Some(arena.arena.name_symbol(name.bytes, name.encoding.as_deref()));
-                    }
-                    "__flags" => {
-                        for name in map.next_value::<Vec<String>>()? {
-                            match name.as_str() {
-                                "old_module" => old_module = true,
-                                "user_class" => user_class = true,
-                                "user_defined" => user_defined = true,
-                                "identity" => identity = true,
-                                other => {
-                                    return Err(de::Error::custom(alloc::format!("unknown flag \"{other}\"")));
-                                }
-                            }
-                        }
-                    }
-                    "__extensions" => {
-                        extensions = map
-                            .next_value::<Vec<NameBuf>>()?
-                            .into_iter()
-                            .map(|name| arena.arena.name_symbol(name.bytes, name.encoding.as_deref()))
-                            .collect();
-                    }
-                    "__value" => payload = deserialize_value_payload(&type_name, arena, &mut map)?,
-                    "__ivars" => ivars = map.next_value_seed(MembersSeed { arena: &mut *arena })?,
-                    "__members" => {
-                        payload = Payload::Members(map.next_value_seed(MembersSeed { arena: &mut *arena })?);
-                    }
-                    "__default" => default = Some(map.next_value_seed(ValueSeed { arena: &mut *arena })?),
-                    "mantissa" => mantissa = Some(map.next_value_seed(BytesSeed)?),
-                    "__base64" => base64_text = map.next_value()?,
-                    "__encoding" => encoding = Some(map.next_value::<NameBuf>()?.bytes),
-                    other if other.starts_with("__") => {
-                        return Err(de::Error::custom(alloc::format!("unknown envelope key \"{other}\"")));
-                    }
-                    _ => {
-                        let _ = map.next_value::<de::IgnoredAny>()?;
-                    }
-                }
-            }
-
-            // `user_class` is Ruby's marker for a subclass of a built-in type, `user_defined` for a
-            // `_dump` string; both need the class, and only fit these types.
-            if user_class && !matches!(type_name.as_str(), "bytes" | "str" | "regexp" | "array" | "hash") {
-                return Err(de::Error::custom(
-                    "\"user_class\" is only valid on \"bytes\", \"str\", \"regexp\", \"array\" and \"hash\"",
-                ));
-            }
-            if user_defined && !matches!(type_name.as_str(), "bytes" | "str") {
-                return Err(de::Error::custom(
-                    "\"user_defined\" is only valid on \"bytes\" and \"str\"",
-                ));
-            }
-            if user_class && user_defined {
-                return Err(de::Error::custom(
-                    "\"user_class\" and \"user_defined\" exclude each other",
-                ));
-            }
-            if (user_class || user_defined) && class.is_none() {
-                return Err(de::Error::custom(
-                    "\"user_class\" and \"user_defined\" need a \"__class\"",
-                ));
-            }
-
-            if identity && !(user_class && type_name == "hash") {
-                return Err(de::Error::custom("\"identity\" needs \"user_class\" on a \"hash\""));
-            }
-
-            if default.is_some() && type_name != "hash" {
-                return Err(de::Error::custom("\"__default\" is only valid on a \"hash\""));
-            }
-            if encoding.is_some() && !matches!(type_name.as_str(), "str" | "regexp" | "symbol") {
-                return Err(de::Error::custom(
-                    "\"__encoding\" is only valid on \"str\", \"regexp\" and \"symbol\"",
-                ));
-            }
-            if old_module && type_name != "module" {
-                return Err(de::Error::custom("\"old_module\" is only valid on a \"module\""));
-            }
-            if mantissa.is_some() && type_name != "float" {
-                return Err(de::Error::custom("\"mantissa\" is only valid on a \"float\""));
-            }
-            if class.is_some()
-                && !(user_class || user_defined)
-                && !matches!(type_name.as_str(), "struct" | "object" | "data" | "user_marshal")
-            {
-                return Err(de::Error::custom(
-                    "\"__class\" on this \"__type\" needs the \"user_class\" or \"user_defined\" flag",
-                ));
-            }
-
-            // A `Str` that is not valid UTF-8 carries its bytes as base64 text.
-            if base64_text {
-                if let Payload::Text(text) = &payload {
-                    payload = Payload::Bytes(base64::decode(text).ok_or_else(|| de::Error::custom("invalid base64"))?);
-                }
-            }
-
-            let id = build_from_payload(
-                arena,
-                &type_name,
-                class,
-                old_module,
-                default,
-                encoding.as_deref(),
-                payload,
-                mantissa,
-            )
-            .map_err(de::Error::custom)?;
-
-            if user_class {
-                let class = class.ok_or_else(|| de::Error::custom(NEEDS_CLASS))?;
-                if !arena.set_user_class_sym(id, class) {
-                    return Err(de::Error::custom(INVALID_ID));
-                }
-                if identity {
-                    arena.mark_identity_subclass(id);
-                }
-            }
-            if user_defined {
-                let class = class.ok_or_else(|| de::Error::custom(NEEDS_CLASS))?;
-                if !arena.set_user_defined_sym(id, class) {
-                    return Err(de::Error::custom(INVALID_ID));
-                }
-            }
-            for module in extensions {
-                if !arena.push_extension_sym(id, module) {
-                    return Err(de::Error::custom("this value cannot have \"__extensions\""));
-                }
-            }
-            for (name, value) in ivars {
-                if !arena.push_wrapper_ivar_sym(id, name, value) {
-                    return Err(de::Error::custom(
-                        "this value cannot have \"__ivars\", or one has an empty name",
-                    ));
-                }
-            }
-
-            Ok(id)
-        })();
+        let result = read_envelope(arena, map);
         arena.depth -= 1;
         result
+    }
+}
+
+// The recursion goes through `read_envelope`, up to `MAX_NESTING` deep, on stacks as small as Windows' 1 MiB
+// main thread. A debug build gives every temporary of a function its own stack slot, so whatever does not recurse
+// is kept out of it, in `#[inline(never)]` functions.
+fn read_envelope<'de, A: MapAccess<'de>>(arena: &mut Ctx, mut map: A) -> Result<ValueId, A::Error> {
+    let Some(first_key) = map.next_key::<String>()? else {
+        return Err(de::Error::custom("expected a non-empty envelope object"));
+    };
+    if first_key != "__type" {
+        return envelope_out_of_order(arena, first_key, map);
+    }
+    let mut fields = Fields {
+        type_name: map.next_value()?,
+        ..Fields::default()
+    };
+
+    while let Some(key) = map.next_key::<String>()? {
+        match key.as_str() {
+            "__value" | "__members" if !matches!(fields.payload, Payload::None) => {
+                return Err(de::Error::custom("only one \"__value\" or \"__members\" is allowed"));
+            }
+            "__value" => fields.payload = deserialize_value_payload(&fields.type_name, arena, &mut map)?,
+            "__ivars" => fields.ivars = map.next_value_seed(MembersSeed { arena: &mut *arena })?,
+            "__members" => {
+                fields.payload = Payload::Members(map.next_value_seed(MembersSeed { arena: &mut *arena })?);
+            }
+            "__default" => fields.default = Some(map.next_value_seed(ValueSeed { arena: &mut *arena })?),
+            _ => fields.read_flat(&key, arena, &mut map)?,
+        }
+    }
+
+    fields.build(arena)
+}
+
+/// The keys of an envelope, as read so far.
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct Fields {
+    type_name: String,
+    class: Option<SymId>,
+    old_module: bool,
+    user_class: bool,
+    user_defined: bool,
+    identity: bool,
+    extensions: Vec<SymId>,
+    ivars: Vec<(SymId, ValueId)>,
+    payload: Payload,
+    default: Option<ValueId>,
+    encoding: Option<Vec<u8>>,
+    mantissa: Option<Vec<u8>>,
+    base64_text: bool,
+}
+
+impl Fields {
+    /// Reads the value of a key that holds no envelope.
+    #[inline(never)]
+    fn read_flat<'de, A: MapAccess<'de>>(&mut self, key: &str, arena: &mut Ctx, map: &mut A) -> Result<(), A::Error> {
+        match key {
+            "__class" => {
+                let name = map.next_value::<NameBuf>()?;
+                self.class = Some(arena.arena.name_symbol(name.bytes, name.encoding.as_deref()));
+            }
+            "__flags" => {
+                for name in map.next_value::<Vec<String>>()? {
+                    match name.as_str() {
+                        "old_module" => self.old_module = true,
+                        "user_class" => self.user_class = true,
+                        "user_defined" => self.user_defined = true,
+                        "identity" => self.identity = true,
+                        other => {
+                            return Err(de::Error::custom(alloc::format!("unknown flag \"{other}\"")));
+                        }
+                    }
+                }
+            }
+            "__extensions" => {
+                self.extensions = map
+                    .next_value::<Vec<NameBuf>>()?
+                    .into_iter()
+                    .map(|name| arena.arena.name_symbol(name.bytes, name.encoding.as_deref()))
+                    .collect();
+            }
+            "mantissa" => self.mantissa = Some(map.next_value_seed(BytesSeed)?),
+            "__base64" => self.base64_text = map.next_value()?,
+            "__encoding" => self.encoding = Some(map.next_value::<NameBuf>()?.bytes),
+            other if other.starts_with("__") => {
+                return Err(de::Error::custom(alloc::format!("unknown envelope key \"{other}\"")));
+            }
+            _ => {
+                let _ = map.next_value::<de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that the keys fit the type, and builds the value.
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn build<E: de::Error>(self, arena: &mut Ctx) -> Result<ValueId, E> {
+        let Self {
+            type_name,
+            class,
+            old_module,
+            user_class,
+            user_defined,
+            identity,
+            extensions,
+            ivars,
+            mut payload,
+            default,
+            encoding,
+            mantissa,
+            base64_text,
+        } = self;
+
+        // `user_class` is Ruby's marker for a subclass of a built-in type, `user_defined` for a
+        // `_dump` string; both need the class, and only fit these types.
+        if user_class && !matches!(type_name.as_str(), "bytes" | "str" | "regexp" | "array" | "hash") {
+            return Err(de::Error::custom(
+                "\"user_class\" is only valid on \"bytes\", \"str\", \"regexp\", \"array\" and \"hash\"",
+            ));
+        }
+        if user_defined && !matches!(type_name.as_str(), "bytes" | "str") {
+            return Err(de::Error::custom(
+                "\"user_defined\" is only valid on \"bytes\" and \"str\"",
+            ));
+        }
+        if user_class && user_defined {
+            return Err(de::Error::custom(
+                "\"user_class\" and \"user_defined\" exclude each other",
+            ));
+        }
+        if (user_class || user_defined) && class.is_none() {
+            return Err(de::Error::custom(
+                "\"user_class\" and \"user_defined\" need a \"__class\"",
+            ));
+        }
+
+        if identity && !(user_class && type_name == "hash") {
+            return Err(de::Error::custom("\"identity\" needs \"user_class\" on a \"hash\""));
+        }
+
+        if default.is_some() && type_name != "hash" {
+            return Err(de::Error::custom("\"__default\" is only valid on a \"hash\""));
+        }
+        if encoding.is_some() && !matches!(type_name.as_str(), "str" | "regexp" | "symbol") {
+            return Err(de::Error::custom(
+                "\"__encoding\" is only valid on \"str\", \"regexp\" and \"symbol\"",
+            ));
+        }
+        if old_module && type_name != "module" {
+            return Err(de::Error::custom("\"old_module\" is only valid on a \"module\""));
+        }
+        if mantissa.is_some() && type_name != "float" {
+            return Err(de::Error::custom("\"mantissa\" is only valid on a \"float\""));
+        }
+        if class.is_some()
+            && !(user_class || user_defined)
+            && !matches!(type_name.as_str(), "struct" | "object" | "data" | "user_marshal")
+        {
+            return Err(de::Error::custom(
+                "\"__class\" on this \"__type\" needs the \"user_class\" or \"user_defined\" flag",
+            ));
+        }
+
+        // A `Str` that is not valid UTF-8 carries its bytes as base64 text.
+        if base64_text {
+            if let Payload::Text(text) = &payload {
+                payload = Payload::Bytes(base64::decode(text).ok_or_else(|| de::Error::custom("invalid base64"))?);
+            }
+        }
+
+        let id = build_from_payload(
+            arena,
+            &type_name,
+            class,
+            old_module,
+            default,
+            encoding.as_deref(),
+            payload,
+            mantissa,
+        )
+        .map_err(de::Error::custom)?;
+
+        if user_class {
+            let class = class.ok_or_else(|| de::Error::custom(NEEDS_CLASS))?;
+            if !arena.set_user_class_sym(id, class) {
+                return Err(de::Error::custom(INVALID_ID));
+            }
+            if identity {
+                arena.mark_identity_subclass(id);
+            }
+        }
+        if user_defined {
+            let class = class.ok_or_else(|| de::Error::custom(NEEDS_CLASS))?;
+            if !arena.set_user_defined_sym(id, class) {
+                return Err(de::Error::custom(INVALID_ID));
+            }
+        }
+        for module in extensions {
+            if !arena.push_extension_sym(id, module) {
+                return Err(de::Error::custom("this value cannot have \"__extensions\""));
+            }
+        }
+        for (name, value) in ivars {
+            if !arena.push_wrapper_ivar_sym(id, name, value) {
+                return Err(de::Error::custom(
+                    "this value cannot have \"__ivars\", or one has an empty name",
+                ));
+            }
+        }
+
+        Ok(id)
     }
 }
 
@@ -1060,13 +1207,20 @@ fn build_from_payload(
             let (negative, magnitude) = bignum::decimal_to_le_bytes(&s).ok_or("invalid bignum decimal string")?;
             arena.push_bignum(negative, magnitude)
         }
+        ("bignum", Payload::Bytes(b)) => {
+            let (&sign, magnitude) = b.split_first().ok_or("invalid bignum bytes")?;
+            if sign != wire::SIGN_POSITIVE && sign != wire::SIGN_NEGATIVE {
+                return Err("invalid bignum bytes");
+            }
+            arena.push_bignum(sign == wire::SIGN_NEGATIVE, magnitude.to_vec())
+        }
         ("float", Payload::Text(s)) => push_float_payload(arena, s.into_bytes(), mantissa)?,
         ("float", Payload::Bytes(b)) => push_float_payload(arena, b, mantissa)?,
         ("bytes", Payload::Bytes(b)) => arena.push_bytes(b),
         ("str", Payload::Text(s)) => push_str_payload(arena, s.into_bytes(), encoding)?,
         ("str", Payload::Bytes(b)) => push_str_payload(arena, b, encoding)?,
-        ("symbol", Payload::Text(s)) => push_symbol_payload(arena, s.into_bytes(), encoding),
-        ("symbol", Payload::Bytes(b)) => push_symbol_payload(arena, b, encoding),
+        ("symbol", Payload::Text(s)) => push_symbol_payload(arena, s.into_bytes(), encoding)?,
+        ("symbol", Payload::Bytes(b)) => push_symbol_payload(arena, b, encoding)?,
         // Untagged: a UTF-8 tag is in the envelope's `__ivars` (an `E`), so the path is not tagged by its bytes here.
         ("class", Payload::Text(s)) => arena.push_path(Kind::Class, s.into_bytes(), false).ok_or(EMPTY_PATH)?,
         ("class", Payload::Bytes(b)) => arena.push_path(Kind::Class, b, false).ok_or(EMPTY_PATH)?,
@@ -1116,11 +1270,17 @@ const NEEDS_CLASS: &str = "this \"__type\" needs a \"__class\"";
 const EMPTY_PATH: &str = "empty class or module path";
 
 /// A symbol with a named encoding is tagged with it; without one it gets the tag its bytes would anyway.
-fn push_symbol_payload(arena: &mut Arena<'static>, bytes: Vec<u8>, encoding: Option<&[u8]>) -> ValueId {
-    match encoding {
-        Some(name) => arena.push_symbol_with_encoding_name(bytes, name),
+fn push_symbol_payload(
+    arena: &mut Arena<'static>,
+    bytes: Vec<u8>,
+    encoding: Option<&[u8]>,
+) -> Result<ValueId, &'static str> {
+    Ok(match encoding {
+        Some(name) => arena
+            .push_symbol_with_encoding_name(bytes, name)
+            .ok_or("symbol whose bytes are not valid in its encoding")?,
         None => arena.push_symbol(bytes),
-    }
+    })
 }
 
 /// A named encoding tags the bytes with it; otherwise they default to
@@ -1154,15 +1314,18 @@ impl<'de> Visitor<'de> for TextOrBytesVisitor {
         write!(f, "a UTF-8 string or an array of bytes")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Payload, E> {
+        check_payload_len(v.len())?;
         Ok(Payload::Text(String::from(v)))
     }
     fn visit_string<E: de::Error>(self, v: String) -> Result<Payload, E> {
+        check_payload_len(v.len())?;
         Ok(Payload::Text(v))
     }
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Payload, A::Error> {
         BytesVisitor.visit_seq(seq).map(Payload::Bytes)
     }
     fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Payload, E> {
+        check_payload_len(v.len())?;
         Ok(Payload::Bytes(v.to_vec()))
     }
 }
@@ -1182,16 +1345,20 @@ impl<'de> Visitor<'de> for BytesVisitor {
         write!(f, "a base64 string or an array of bytes")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Vec<u8>, E> {
-        base64::decode(v).ok_or_else(|| E::custom("invalid base64"))
+        let decoded = base64::decode(v).ok_or_else(|| E::custom("invalid base64"))?;
+        check_payload_len(decoded.len())?;
+        Ok(decoded)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
         let mut out = Vec::new();
         while let Some(b) = seq.next_element::<u8>()? {
             out.push(b);
         }
+        check_payload_len(out.len())?;
         Ok(out)
     }
     fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+        check_payload_len(v.len())?;
         Ok(v.to_vec())
     }
 }

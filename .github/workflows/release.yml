@@ -17,6 +17,7 @@ jobs:
       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
       startsWith(github.event.workflow_run.head_commit.message, 'Release v')
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: read
@@ -37,30 +38,61 @@ jobs:
         run: |
           VERSION=$(python3 -c 'import tomllib; data = tomllib.load(open("Cargo.toml", "rb")); print(data["workspace"]["package"]["version"])')
           SUBJECT=${MESSAGE%%$'\n'*}
+          [[ "$SUBJECT" =~ ^Release\ v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected Release vX.Y.Z as the commit subject'; exit 1; }
           [[ "$SUBJECT" == "Release v$VERSION" ]] || { echo "Expected release subject Release v$VERSION"; exit 1; }
           TAG="v$VERSION"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG is already released"
+            exit 0
+          fi
           cat > notes.md <<'EOF'
           Prebuilt libraries are attached. Start with the README of the part you use:
 
           - C library: [capi/README.md](https://github.com/@REPO@/blob/@TAG@/capi/README.md)
           - WASM: [wasm/README.md](https://github.com/@REPO@/blob/@TAG@/wasm/README.md)
+          - Python: [python/README.md](https://github.com/@REPO@/blob/@TAG@/python/README.md)
           - Rust crate: [README.md](https://github.com/@REPO@/blob/@TAG@/README.md)
 
-          | Archive | Contents |
+          | Asset | Contents |
           | --- | --- |
-          | `marshal-rs-x86_64-unknown-linux-gnu-std.tar.gz` | Linux x86_64 C library with `std`: `libmarshal_rs.so`, `libmarshal_rs.a`, `include/marshal-rs/marshal-rs.h` |
-          | `marshal-rs-x86_64-unknown-linux-gnu-nostd.tar.gz` | The same C library without `std`; the host supplies the allocator (see the C README) |
-          | `marshal-rs-x86_64-pc-windows-msvc-std.tar.gz` | Windows x86_64 C library with `std`: `marshal_rs.dll`, `marshal_rs.dll.lib` (import library), `marshal_rs.lib` (static), `marshal_rs.pdb`, header |
-          | `marshal-rs-x86_64-pc-windows-msvc-nostd.tar.gz` | The same Windows C library without `std`; the host supplies the allocator |
-          | `marshal-rs-wasm.tar.gz` | WASM package, `--target web` |
+          | `marshal-rs-std-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 C library with `std`: `libmarshal_rs.so`, `libmarshal_rs.a`, `include/marshal-rs/marshal-rs.h` |
+          | `marshal-rs-nostd-x86_64-unknown-linux-gnu.tar.gz` | The same C library without `std`; the host supplies the allocator (see the C README) |
+          | `marshal-rs-std-x86_64-pc-windows-msvc.tar.gz` | Windows x86_64 C library with `std`: `marshal_rs.dll`, `marshal_rs.dll.lib` (import library), `marshal_rs.lib` (static), `marshal_rs.pdb`, header |
+          | `marshal-rs-nostd-x86_64-pc-windows-msvc.tar.gz` | The same Windows C library without `std`; the host supplies the allocator |
+          | `marshal-rs-web-wasm32-unknown-unknown.tar.gz` | WASM package, `--target web` |
+          | `*-cp310-abi3-win_amd64.whl` | Standard CPython 3.10+, Windows x86-64 |
+          | `*-cp310-abi3-manylinux_2_28_x86_64.whl` | Standard CPython 3.10+, Linux x86-64 with glibc 2.28+ |
+          | `*-cp310-abi3-musllinux_1_2_x86_64.whl` | Standard CPython 3.10+, Linux x86-64 with musl 1.2+ |
+          | `marshal_rs-*.tar.gz` | Python source distribution |
 
-          Each archive includes LICENSE.md. `SHA256SUMS.txt` lists the SHA-256 of each archive. All changes: [CHANGELOG.md](https://github.com/@REPO@/blob/@TAG@/CHANGELOG.md)
+          Download the wheel for your platform and run `python -m pip install ./<wheel-filename>.whl`.
+
+          C and WASM archives include LICENSE.md. Python wheels include LICENSE.txt. `SHA256SUMS.txt` lists their SHA-256 checksums. All changes: [CHANGELOG.md](https://github.com/@REPO@/blob/@TAG@/CHANGELOG.md)
           EOF
           sed -i "s|@REPO@|$GH_REPO|g; s|@TAG@|$TAG|g" notes.md
           # The `dist-*` archives are built by the CI run that passed.
           gh run download "$RUN_ID" --pattern 'dist-*' --dir dist
-          mkdir -p assets && find dist -name '*.tar.gz' -exec mv {} assets/ \;
-          (cd assets && sha256sum *.tar.gz > SHA256SUMS.txt)
+          mkdir -p assets && find dist \( -name '*.tar.gz' -o -name '*.whl' \) -exec mv {} assets/ \;
           archives=(assets/*.tar.gz)
-          [[ "${#archives[@]}" -eq 5 && -f "${archives[0]}" ]]
+          [[ "${#archives[@]}" -eq 6 && -f "${archives[0]}" ]]
+          wheels=(assets/*.whl)
+          [[ "${#wheels[@]}" -eq 3 && -f "assets/marshal_rs-$VERSION-cp310-abi3-win_amd64.whl" ]]
+          [[ -f "assets/marshal_rs-$VERSION-cp310-abi3-manylinux_2_28_x86_64.whl" ]]
+          [[ -f "assets/marshal_rs-$VERSION-cp310-abi3-musllinux_1_2_x86_64.whl" ]]
+          (cd assets && sha256sum -- * > SHA256SUMS.txt)
           gh release create "$TAG" --target "$SHA" --notes-file notes.md assets/*
+
+  publish-crate:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked

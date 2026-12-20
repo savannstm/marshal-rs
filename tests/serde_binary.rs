@@ -1,6 +1,3 @@
-//! The envelope through a binary format, which writes bytes as byte strings rather than base64 text. JSON never takes
-//! those paths: a binary payload, a name that isn't UTF-8, and the error messages that name what a value should have been.
-
 #![cfg(feature = "serde")]
 
 use marshal_rs::{

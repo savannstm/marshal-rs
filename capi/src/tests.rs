@@ -38,13 +38,13 @@ fn load_reports_why_and_where() {
 fn out_parameters_may_be_null_and_uninitialized_memory_is_fine() {
     unsafe {
         let arena = load_bytes(b"\x04\x08i\x06");
-        let root = mrs_root(&*arena);
-        assert!(mrs_as_i64(&*arena, root, null_mut()));
+        let root = mrs_root(&raw const *arena);
+        assert!(mrs_as_i64(&raw const *arena, root, null_mut()));
         let mut value = core::mem::MaybeUninit::<i64>::uninit();
-        assert!(mrs_as_i64(&*arena, root, value.as_mut_ptr()));
+        assert!(mrs_as_i64(&raw const *arena, root, value.as_mut_ptr()));
         assert_eq!(value.assume_init(), 1);
-        assert!(!mrs_as_bool(&*arena, root, null_mut()));
-        assert!(!mrs_as_bytes(&*arena, root, null_mut(), null_mut()));
+        assert!(!mrs_as_bool(&raw const *arena, root, null_mut()));
+        assert!(!mrs_as_bytes(&raw const *arena, root, null_mut(), null_mut()));
         mrs_arena_free(arena);
     }
 }
@@ -60,7 +60,12 @@ fn strings_borrow_from_one_copy_of_the_input_and_outlive_the_callers_buffer() {
             arena
         };
         let (mut ptr, mut len) = (null(), 0);
-        assert!(mrs_as_bytes(&*arena, mrs_root(&*arena), &raw mut ptr, &raw mut len));
+        assert!(mrs_as_bytes(
+            &raw const *arena,
+            mrs_root(&raw const *arena),
+            &raw mut ptr,
+            &raw mut len
+        ));
         assert_eq!(slice::from_raw_parts(ptr, len), b"abc");
         assert_eq!(dump_bytes(arena), b"\x04\x08I\"\x08abc\x06:\x06ET");
         mrs_arena_free(arena);
@@ -74,11 +79,11 @@ fn many_streams_come_out_one_by_one() {
         let mut error = NO_ERROR;
         let list = mrs_load_many(bytes.as_ptr(), bytes.len(), &raw mut error);
         assert!(!list.is_null());
-        assert_eq!(mrs_arena_list_len(&*list), 2);
-        let first = mrs_arena_list_take(&mut *list, 0);
+        assert_eq!(mrs_arena_list_len(&raw const *list), 2);
+        let first = mrs_arena_list_take(&raw mut *list, 0);
         assert!(!first.is_null());
-        assert!(mrs_arena_list_take(&mut *list, 0).is_null());
-        assert!(mrs_arena_list_take(&mut *list, 2).is_null());
+        assert!(mrs_arena_list_take(&raw mut *list, 0).is_null());
+        assert!(mrs_arena_list_take(&raw mut *list, 2).is_null());
         // an arena taken out outlives the list, and the one left behind is freed with it
         mrs_arena_list_free(list);
         assert_eq!(dump_bytes(first), b"\x04\x08i\x06");
@@ -142,8 +147,8 @@ fn dump_pointers_and_bignum_text_are_freed_exactly() {
         let arena = load_bytes(b"\x04\x08l+\x07\x01\x02\x03\x04");
         let (mut ptr, mut len) = (null_mut(), 0);
         assert!(mrs_as_bignum_decimal(
-            &*arena,
-            mrs_root(&*arena),
+            &raw const *arena,
+            mrs_root(&raw const *arena),
             &raw mut ptr,
             &raw mut len
         ));
@@ -151,8 +156,8 @@ fn dump_pointers_and_bignum_text_are_freed_exactly() {
         mrs_buffer_free(ptr, len);
         // with nowhere to put the text nothing is allocated, so nothing leaks
         assert!(mrs_as_bignum_decimal(
-            &*arena,
-            mrs_root(&*arena),
+            &raw const *arena,
+            mrs_root(&raw const *arena),
             null_mut(),
             null_mut()
         ));
@@ -275,8 +280,8 @@ fn nothing_is_allocated_that_could_not_be_freed() {
         assert!(mrs_dump(arena, null_mut()).is_null());
         let mut ptr = null_mut();
         assert!(mrs_as_bignum_decimal(
-            &*arena,
-            mrs_root(&*arena),
+            &raw const *arena,
+            mrs_root(&raw const *arena),
             &raw mut ptr,
             null_mut()
         ));
@@ -408,11 +413,11 @@ fn object_members_extensions_and_extra_ivars_are_listed() {
 
         // An array with one instance variable, `@z => 1`. On an object such a variable is a member instead.
         let loaded = load_bytes(b"\x04\x08I[\x00\x06:\x07@zi\x06");
-        let root = mrs_root(&*loaded);
-        assert_eq!(mrs_extra_ivar_count(&*loaded, root), 1);
+        let root = mrs_root(&raw const *loaded);
+        assert_eq!(mrs_extra_ivar_count(&raw const *loaded, root), 1);
         let (mut ivar, mut ivar_len) = (null(), 0);
         assert!(mrs_extra_ivar_name_at(
-            &*loaded,
+            &raw const *loaded,
             root,
             0,
             &raw mut ivar,
@@ -421,8 +426,8 @@ fn object_members_extensions_and_extra_ivars_are_listed() {
         assert_eq!(slice::from_raw_parts(ivar, ivar_len), b"@z");
         let mut value = 0i64;
         assert!(mrs_as_i64(
-            &*loaded,
-            mrs_extra_ivar_value_at(&*loaded, root, 0),
+            &raw const *loaded,
+            mrs_extra_ivar_value_at(&raw const *loaded, root, 0),
             &raw mut value
         ));
         assert_eq!(value, 1);
@@ -766,20 +771,11 @@ fn a_symbol_encoding_that_is_not_a_string_is_unsupported() {
     assert_eq!(error.code, MrsError::Unsupported);
 }
 
-#[cfg(feature = "std")]
-extern "C" fn refuse_alloc(_size: usize, _align: usize) -> *mut u8 {
-    null_mut()
-}
-
-#[cfg(feature = "std")]
-extern "C" fn ignore_free(_ptr: *mut u8, _size: usize, _align: usize) {}
-
-#[cfg(feature = "std")]
 #[test]
-fn the_host_allocator_hook_is_accepted_with_std() {
-    // With `std` the hook is ignored; it must not change anything else the tests rely on.
-    mrs_set_allocator(refuse_alloc, ignore_free);
+fn incomplete_allocator_registration_keeps_the_system_allocator() {
     unsafe {
+        assert!(!mrs_set_allocator(None, None));
+        mrs_set_panic_handler(None);
         let arena = load_bytes(b"\x04\x08i\x06");
         assert_eq!(dump_bytes(arena), b"\x04\x08i\x06");
         mrs_arena_free(arena);
@@ -809,7 +805,7 @@ fn load_as_and_load_many_as_accept_or_reject_by_version() {
             MrsRubyVersion::V1_8_1 as u32,
             &raw mut error,
         );
-        assert_eq!(mrs_arena_list_len(&*list), 1);
+        assert_eq!(mrs_arena_list_len(&raw const *list), 1);
         mrs_arena_list_free(list);
     }
 }
@@ -844,7 +840,7 @@ fn arena_new_as_and_convert_to_rewrite_versioned_floats() {
             &raw mut reason_len
         ));
         assert_eq!(value, MRS_VALUE_ID_NONE);
-        assert_eq!(bytes_arg(reason, reason_len), b"unknown Ruby version");
+        assert_eq!(bytes_arg(reason, reason_len), Some(&b"unknown Ruby version"[..]));
         mrs_arena_free(arena);
     }
 }
@@ -859,10 +855,6 @@ fn load_accepts_null_out_error() {
 }
 
 #[test]
-#[allow(
-    clippy::assert_is_empty,
-    reason = "The assertion directly expresses the expected emptiness."
-)]
 fn convert_to_reports_conversion_and_encoding_len_errors() {
     unsafe {
         let arena = &mut *mrs_arena_new_as(MrsRubyVersion::V4_0 as u32);
@@ -879,7 +871,7 @@ fn convert_to_reports_conversion_and_encoding_len_errors() {
             &raw mut reason_len
         ));
         assert_eq!(value, empty_sym);
-        assert!(!bytes_arg(reason, reason_len).is_empty());
+        assert!(!bytes_arg(reason, reason_len).unwrap().is_empty());
 
         assert!(!mrs_convert_to(
             arena,
@@ -891,7 +883,7 @@ fn convert_to_reports_conversion_and_encoding_len_errors() {
             &raw mut reason_len
         ));
         assert_eq!(value, MRS_VALUE_ID_NONE);
-        assert_eq!(bytes_arg(reason, reason_len), b"encoding name too long");
+        assert_eq!(bytes_arg(reason, reason_len), Some(&b"encoding name too long"[..]));
         mrs_arena_free(arena);
     }
 }
@@ -905,7 +897,7 @@ fn set_compare_by_identity_marks_hash_and_rejects_non_hash() {
         assert_ne!(mrs_flags(v4, hash) & MRS_FLAG_USER_CLASS, 0);
         let (mut class_ptr, mut class_len) = (null(), 0);
         assert!(mrs_class_name(v4, hash, &raw mut class_ptr, &raw mut class_len));
-        assert_eq!(bytes_arg(class_ptr, class_len), b"Hash");
+        assert_eq!(bytes_arg(class_ptr, class_len), Some(&b"Hash"[..]));
         assert!(mrs_set_root(v4, hash));
         assert_eq!(dump_bytes(v4), b"\x04\x08C:\x09Hash{\x00");
 
@@ -932,7 +924,7 @@ fn set_string_with_encoding_updates_kind_bytes_and_encoding() {
         assert_eq!(mrs_kind(v4, bytes_val), MrsKind::Bytes);
         let (mut ptr, mut len) = (null(), 0);
         assert!(mrs_as_bytes(v4, bytes_val, &raw mut ptr, &raw mut len));
-        assert_eq!(bytes_arg(ptr, len), b"b");
+        assert_eq!(bytes_arg(ptr, len), Some(&b"b"[..]));
 
         assert!(mrs_set_string_with_encoding(
             v4,
@@ -944,9 +936,9 @@ fn set_string_with_encoding_updates_kind_bytes_and_encoding() {
         ));
         assert_eq!(mrs_kind(v4, bytes_val), MrsKind::Str);
         assert!(mrs_as_bytes(v4, bytes_val, &raw mut ptr, &raw mut len));
-        assert_eq!(bytes_arg(ptr, len), b"c");
+        assert_eq!(bytes_arg(ptr, len), Some(&b"c"[..]));
         assert!(mrs_encoding_name(v4, bytes_val, &raw mut ptr, &raw mut len));
-        assert_eq!(bytes_arg(ptr, len), b"UTF-8");
+        assert_eq!(bytes_arg(ptr, len), Some(&b"UTF-8"[..]));
 
         assert!(!mrs_set_string_with_encoding(
             v4,
@@ -988,5 +980,235 @@ fn set_mantissa_bytes_controls_dumped_float_mantissa() {
         assert_eq!(dump_bytes(v192), with_tail);
         assert!(!mrs_set_mantissa_bytes(v192, 99));
         mrs_arena_free(v192);
+    }
+}
+
+#[test]
+fn tokens_read_and_write_back() {
+    let input = b"\x04\x08[\x07i\x06:\x06a";
+    let mut buffer = [0; 16];
+    let mut writer = MrsWriter {
+        data: buffer.as_mut_ptr(),
+        capacity: buffer.len(),
+        len: 0,
+    };
+    unsafe {
+        let reader = mrs_reader_new(input.as_ptr(), input.len(), core::ptr::null_mut());
+        let mut token = core::mem::MaybeUninit::<MrsToken>::uninit();
+        assert!(mrs_reader_next(reader, token.as_mut_ptr()));
+        assert!(mrs_write_header(&raw mut writer));
+        assert!(mrs_write_array_header(&raw mut writer, token.assume_init().count));
+        assert!(mrs_reader_next(reader, token.as_mut_ptr()));
+        assert!(mrs_write_fixnum(&raw mut writer, token.assume_init().value));
+        assert!(mrs_reader_next(reader, token.as_mut_ptr()));
+        let symbol = token.assume_init();
+        assert!(mrs_write_symbol(&raw mut writer, symbol.data, symbol.data_len));
+        assert!(!mrs_reader_next(reader, token.as_mut_ptr()));
+        assert_eq!(mrs_reader_error(reader), MrsError::UnexpectedEof);
+        mrs_reader_free(reader);
+
+        let len = writer.len;
+        assert!(!mrs_write_string(&raw mut writer, input.as_ptr(), input.len()));
+        assert_eq!(writer.len, len);
+    }
+    assert_eq!(&buffer[..writer.len], input);
+}
+
+#[test]
+fn null_handles_and_oversized_token_lengths_are_rejected() {
+    let mut err = NO_ERROR;
+    let mut len = 0usize;
+    let mut buf = [0u8; 16];
+    let mut writer = MrsWriter {
+        data: buf.as_mut_ptr(),
+        capacity: buf.len(),
+        len: 0,
+    };
+    unsafe {
+        assert!(mrs_load_ex(null(), 1, &raw mut err).is_null());
+        assert_eq!(err.code, MrsError::InvalidHeader);
+        assert!(mrs_load_ex(buf.as_ptr(), i32::MAX as usize + 1, &raw mut err).is_null());
+        assert_eq!(err.code, MrsError::LengthOverflow);
+        assert!(mrs_dump(null(), &raw mut len).is_null());
+        assert_eq!(mrs_root(null()), MRS_VALUE_ID_NONE);
+        assert_eq!(mrs_kind(null(), 0), MrsKind::Invalid);
+        assert_eq!(mrs_arena_list_len(null()), 0);
+        assert!(mrs_arena_list_take(null_mut(), 0).is_null());
+        assert!(!mrs_write_len(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_array_header(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_hash_header(&raw mut writer, 0x8000_0000, false));
+        assert!(!mrs_write_symbol_link(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_object_link(&raw mut writer, 0x8000_0000));
+        assert!(!mrs_write_string(&raw mut writer, null(), 1));
+        assert!(!mrs_write_bignum(&raw mut writer, false, null(), 1));
+        assert_eq!(writer.len, 0);
+        let mut rerr = MrsError::Ok;
+        assert!(mrs_reader_new(null(), 1, &raw mut rerr).is_null());
+        assert_eq!(rerr, MrsError::InvalidHeader);
+    }
+}
+
+/// Walks `input` the way the header asks: an `Ivar` wraps one value, and its pair count is read after that value.
+/// Writes every token back and returns what was written, with the kinds seen.
+unsafe fn rewrite_tokens(input: &[u8]) -> (Vec<u8>, Vec<MrsTokenKind>) {
+    let mut buffer = vec![0; 256];
+    let mut writer = MrsWriter {
+        data: buffer.as_mut_ptr(),
+        capacity: buffer.len(),
+        len: 0,
+    };
+    let mut kinds = Vec::new();
+    unsafe {
+        let reader = mrs_reader_new(input.as_ptr(), input.len(), null_mut());
+        assert!(mrs_write_header(&raw mut writer));
+        // Values still owed by each open container; `true` marks an `Ivar`.
+        let mut open = vec![(1u32, false)];
+        let mut symbols: Vec<Vec<u8>> = Vec::new();
+        let mut token = core::mem::MaybeUninit::<MrsToken>::uninit();
+        while !open.is_empty() {
+            assert!(
+                mrs_reader_next(reader, token.as_mut_ptr()),
+                "{:?}",
+                mrs_reader_error(reader)
+            );
+            let token = token.assume_init();
+            kinds.push(token.kind);
+            let (w, data, len) = (&raw mut writer, token.data, token.data_len);
+            let named = |tag: u8, symbols: &mut Vec<Vec<u8>>| {
+                let name = slice::from_raw_parts(token.name, token.name_len);
+                assert!(mrs_write_byte(w, tag));
+                if let Some(at) = symbols.iter().position(|symbol| symbol == name) {
+                    assert!(mrs_write_symbol_link(w, at as u32));
+                } else {
+                    symbols.push(name.to_vec());
+                    assert!(mrs_write_symbol(w, name.as_ptr(), name.len()));
+                }
+            };
+            let mut owed = 0;
+            match token.kind {
+                MrsTokenKind::Nil => assert!(mrs_write_nil(w)),
+                MrsTokenKind::True | MrsTokenKind::False => {
+                    assert!(mrs_write_bool(w, token.kind == MrsTokenKind::True));
+                }
+                MrsTokenKind::Fixnum => assert!(mrs_write_fixnum(w, token.value)),
+                MrsTokenKind::Bignum => assert!(mrs_write_bignum(w, token.negative, data, len)),
+                MrsTokenKind::Float => assert!(mrs_write_float(w, data, len)),
+                MrsTokenKind::String => assert!(mrs_write_string(w, data, len)),
+                MrsTokenKind::Regexp => assert!(mrs_write_regexp(w, data, len, token.options)),
+                MrsTokenKind::Symbol => {
+                    let name = slice::from_raw_parts(data, len);
+                    if let Some(at) = symbols.iter().position(|symbol| symbol == name) {
+                        assert!(mrs_write_symbol_link(w, at as u32));
+                    } else {
+                        symbols.push(name.to_vec());
+                        assert!(mrs_write_symbol(w, data, len));
+                    }
+                }
+                MrsTokenKind::Link => assert!(mrs_write_object_link(w, token.count)),
+                MrsTokenKind::Array => {
+                    assert!(mrs_write_array_header(w, token.count));
+                    owed = token.count;
+                }
+                MrsTokenKind::Hash => {
+                    assert!(mrs_write_hash_header(w, token.count, token.has_default));
+                    owed = token.count * 2 + u32::from(token.has_default);
+                }
+                MrsTokenKind::Object | MrsTokenKind::Struct => {
+                    named(
+                        if token.kind == MrsTokenKind::Object { b'o' } else { b'S' },
+                        &mut symbols,
+                    );
+                    assert!(mrs_write_len(w, token.count));
+                    owed = token.count * 2;
+                }
+                MrsTokenKind::Ivar => {
+                    assert!(mrs_write_byte(w, b'I'));
+                    open.push((1, true));
+                    continue;
+                }
+                kind => panic!("not handled here: {kind:?}"),
+            }
+            if owed > 0 {
+                open.push((owed, false));
+                continue;
+            }
+            while let Some(top) = open.last_mut() {
+                top.0 -= 1;
+                if top.0 > 0 {
+                    break;
+                }
+                if open.pop().is_some_and(|(_, ivar)| ivar) {
+                    let mut count = 0;
+                    assert!(mrs_reader_next_ivar_count(reader, &raw mut count));
+                    assert!(mrs_write_len(&raw mut writer, count));
+                    if count > 0 {
+                        open.push((count * 2, false));
+                        break;
+                    }
+                }
+            }
+        }
+        mrs_reader_free(reader);
+    }
+    buffer.truncate(writer.len);
+    (buffer, kinds)
+}
+
+#[test]
+fn every_value_token_and_its_ivars_read_and_write_back() {
+    // [nil, true, false, -4, 2**32, 1.5, "a" (UTF-8), /a/, {1 => 2, default 3}, obj, struct, link, []]
+    let input: &[u8] = b"\x04\x08[\x120TFi\xf7l+\x08\x00\x00\x00\x00\x01\x00f\x081.5I\"\x06a\x06:\x06ET\
+/\x06a\x00}\x06i\x06i\x07i\x08o:\x06A\x06:\x07@a0S:\x06B\x06:\x06bT@\x06[\x00";
+    let (written, kinds) = unsafe { rewrite_tokens(input) };
+    assert_eq!(written, input);
+    for kind in [
+        MrsTokenKind::Bignum,
+        MrsTokenKind::Float,
+        MrsTokenKind::Ivar,
+        MrsTokenKind::Regexp,
+        MrsTokenKind::Hash,
+        MrsTokenKind::Object,
+        MrsTokenKind::Struct,
+        MrsTokenKind::Link,
+    ] {
+        assert!(kinds.contains(&kind), "{kind:?}");
+    }
+}
+
+#[test]
+fn c_version_numbers_index_the_core_list() {
+    use MrsRubyVersion::*;
+    let c = [V1_8_1, V1_8_7, V1_9_2, V1_9_3, V2_7, V3_3, V3_4, V4_0];
+    assert_eq!(c.len(), RubyVersion::ALL.len());
+    for (index, version) in c.into_iter().enumerate() {
+        assert_eq!(version as usize, index);
+    }
+    assert!(version_arg(RubyVersion::ALL.len() as u32).is_none());
+}
+
+#[test]
+fn arenas_of_one_list_are_read_on_separate_threads() {
+    // They share one copy of the input through an `Arc`, which is what the thread-safety promise rests on.
+    let bytes = b"\x04\x08[\x07i\x06i\x07\x04\x08[\x07i\x08i\x09".to_vec();
+    unsafe {
+        let list = mrs_load_many(bytes.as_ptr(), bytes.len(), null_mut());
+        assert_eq!(mrs_arena_list_len(list), 2);
+        let arenas = [
+            mrs_arena_list_take(list, 0) as usize,
+            mrs_arena_list_take(list, 1) as usize,
+        ];
+        mrs_arena_list_free(list);
+        let handles = arenas.map(|arena| {
+            std::thread::spawn(move || {
+                let arena = arena as *mut MrsArena;
+                let first = mrs_array_get(arena, mrs_root(arena), 0);
+                let mut value = 0;
+                assert!(mrs_as_i64(arena, first, &raw mut value));
+                mrs_arena_free(arena);
+                value
+            })
+        });
+        let values = handles.map(|handle| handle.join().unwrap());
+        assert_eq!(values, [1, 3]);
     }
 }

@@ -1,19 +1,3 @@
-//! Real Ruby 4 against marshal-rs, on fuzzing inputs. Every file in `MARSHAL_RUBY_CORPUS` (default: `fuzz/seeds`) is
-//! read every way it can be: as a Marshal stream with `load_as` for 4.0, and with `load` followed by
-//! `convert_to(V4_0)`; as JSON or CBOR through the serde envelope, followed by `convert_to(V4_0)`. Then
-//! `tests/fixtures/corpus.rb`, after defining a stand-in for every class and module a stream names, requires Ruby to:
-//!
-//! * load whatever `load_as` accepts, and read marshal-rs's dump of it as the same data (`Marshal.dump` writes the same
-//!   bytes for both);
-//! * load marshal-rs's dump after every `convert_to(V4_0)` that succeeds.
-//!
-//! marshal-rs must then dump what Ruby wrote back to the same bytes. What Ruby cannot judge is left out: `_load_data`
-//! (it needs a C class), names that are not plain constant paths or that Ruby already uses for something else, one
-//! name used as two kinds of class, regexps Ruby cannot compile, `_dump` values with instance variables whose names
-//! have no `@`, and, on Windows, fixnums past 31 bits.
-//!
-//! Failing inputs are listed, and copied to `MARSHAL_RUBY_FINDINGS` if it is set. One copied into `fuzz/seeds` stays a
-//! regression test. Needs Ruby 4 on `PATH`, unless `MARSHAL_SKIP_RUBIES` lists `4` (or `all`).
 #![cfg(not(miri))]
 
 use marshal_rs::{Arena, Kind, RubyVersion, ValueRef, dump, load, load_as};
@@ -319,60 +303,57 @@ fn ruby_reads_what_marshal_rs_accepts_and_writes() {
     );
 }
 
-/// Runs `corpus.rb` over `cases`, and returns the problem with each case, if any.
+/// Runs `corpus.rb` on each case, and returns the problem with each case, if any.
+///
+/// Each case gets its own Ruby process: Ruby's symbol table is shared by a process, so a case judged after others can
+/// get a different verdict than it gets alone.
 fn judge(cases: &[Case]) -> Vec<Option<String>> {
-    let mut input = String::new();
-    for (id, case) in cases.iter().enumerate() {
-        let defs: Vec<_> = case.needs.iter().map(|(name, need)| need.def(name)).collect();
-        let line = json!({"id": id, "defs": defs, "out": hex(&case.out), "orig": case.orig.as_deref().map(hex)});
-        input.push_str(&line.to_string());
-        input.push('\n');
-    }
     let cases_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ruby_corpus.jsonl");
-    fs::write(&cases_path, input).expect("write the cases");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/corpus.rb");
-    let output = Command::new("ruby")
-        .arg(&script)
-        .arg(&cases_path)
-        .output()
-        .expect("run Ruby");
-    assert!(
-        output.status.success(),
-        "corpus.rb failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let mut verdicts = vec![None; cases.len()];
     let (mut ok, mut skips) = (0, 0);
-    for line in String::from_utf8(output.stdout)
-        .expect("corpus.rb prints ASCII")
-        .lines()
-    {
-        let mut parts = line.splitn(3, ' ');
-        let (verdict, id, rest) = (parts.next(), parts.next(), parts.next().unwrap_or_default());
-        let id = id.and_then(|id| id.parse::<usize>().ok()).expect("a case id");
-        verdicts[id] = match verdict {
-            Some("OK") => {
-                ok += 1;
-                // Ruby's own writing of the value: marshal-rs must give it back byte for byte.
-                let written = from_hex(rest);
-                match load_as(&written, RubyVersion::V4_0) {
-                    Ok(arena) if dump(&arena) == written => None,
-                    Ok(arena) => Some(format!(
-                        "marshal-rs does not write Ruby's dump {rest} back, but {}",
-                        hex(&dump(&arena))
-                    )),
-                    Err(error) => Some(format!("marshal-rs refuses Ruby's dump {rest}: {error:?}")),
+    let verdicts = cases
+        .iter()
+        .map(|case| {
+            let defs: Vec<_> = case.needs.iter().map(|(name, need)| need.def(name)).collect();
+            let line = json!({"id": 0, "defs": defs, "out": hex(&case.out), "orig": case.orig.as_deref().map(hex)});
+            fs::write(&cases_path, format!("{line}\n")).expect("write the case");
+            let output = Command::new("ruby")
+                .arg(&script)
+                .arg(&cases_path)
+                .output()
+                .expect("run Ruby");
+            assert!(
+                output.status.success(),
+                "corpus.rb failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).expect("corpus.rb prints ASCII");
+            let line = stdout.lines().next().expect("a verdict");
+            let mut parts = line.splitn(3, ' ');
+            let (verdict, rest) = (parts.next(), parts.nth(1).unwrap_or_default());
+            match verdict {
+                Some("OK") => {
+                    ok += 1;
+                    // Ruby's own writing of the value: marshal-rs must give it back byte for byte.
+                    let written = from_hex(rest);
+                    match load_as(&written, RubyVersion::V4_0) {
+                        Ok(arena) if dump(&arena) == written => None,
+                        Ok(arena) => Some(format!(
+                            "marshal-rs does not write Ruby's dump {rest} back, but {}",
+                            hex(&dump(&arena))
+                        )),
+                        Err(error) => Some(format!("marshal-rs refuses Ruby's dump {rest}: {error:?}")),
+                    }
                 }
+                Some("SKIP") => {
+                    skips += 1;
+                    None
+                }
+                Some("FAIL") => Some(rest.to_owned()),
+                _ => panic!("corpus.rb printed {line:?}"),
             }
-            Some("SKIP") => {
-                skips += 1;
-                None
-            }
-            Some("FAIL") => Some(rest.to_owned()),
-            _ => panic!("corpus.rb printed {line:?}"),
-        };
-    }
+        })
+        .collect();
     eprintln!("Ruby judged {ok} cases and skipped {skips}");
     verdicts
 }

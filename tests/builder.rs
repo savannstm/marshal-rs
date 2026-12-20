@@ -1,4 +1,3 @@
-//! The builder and in-place mutation API must refuse ids and indexes that don't fit, not corrupt the arena.
 #![cfg(feature = "alloc")]
 
 use marshal_rs::{Arena, RubyVersion, ValueRef, dump, load, value::MAX_EQ_DEPTH};
@@ -75,10 +74,6 @@ fn symbols_pushed_after_into_owned_reuse_the_loaded_ones() {
 }
 
 #[test]
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Fixture values are bounded, or intentionally reduced to wire-format bytes."
-)]
 fn builder_refuses_values_ruby_would_not_read_back() {
     let mut arena = Arena::builder();
     // The first id past the encoding table.
@@ -433,10 +428,7 @@ fn is_found_as_key(stored: Build, probe: Build) -> bool {
     ValueRef::root(&arena).lookup(ValueRef::new(&other, wanted)).is_some()
 }
 
-#[allow(
-    clippy::tuple_array_conversions,
-    reason = "Named values explain the individual fixture elements."
-)]
+#[allow(clippy::tuple_array_conversions)]
 fn one_and_symbol(arena: &mut Arena<'static>) -> marshal_rs::ValueId {
     let (one, symbol) = (arena.push_fixnum(1), arena.push_symbol(b"s".to_vec()));
     arena.push_array(&[one, symbol]).unwrap()
@@ -587,13 +579,17 @@ fn a_regexp_can_be_retagged_without_losing_its_options() {
 fn symbols_with_the_same_bytes_and_different_tags_stay_distinct() {
     let mut arena = Arena::builder();
     let plain = arena.push_symbol(b"x".to_vec());
-    let bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus");
-    let sjis = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS");
+    let bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus").unwrap();
+    let sjis = arena
+        .push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS")
+        .unwrap();
     let mut arena = arena.into_owned();
 
     // After `into_owned` the lookup is rebuilt; each tag still finds its own symbol.
-    let again_bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus");
-    let again_sjis = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS");
+    let again_bogus = arena.push_symbol_with_encoding_name(b"x".to_vec(), b"Bogus").unwrap();
+    let again_sjis = arena
+        .push_symbol_with_encoding_name(b"x".to_vec(), b"Shift_JIS")
+        .unwrap();
     let again_plain = arena.push_symbol(b"x".to_vec());
     let all = arena
         .push_array(&[plain, bogus, sjis, again_plain, again_bogus, again_sjis])
@@ -678,10 +674,18 @@ fn failed_slot_and_decorator_mutations_leave_the_arena_unchanged() {
 #[test]
 fn hash_lookup_distinguishes_symbol_encodings_and_matches_ascii_8bit_strings() {
     let mut arena = Arena::builder();
-    let iso = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"ISO-8859-1");
-    let win = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"Windows-1252");
-    let custom_a = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomA");
-    let custom_b = arena.push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomB");
+    let iso = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"ISO-8859-1")
+        .unwrap();
+    let win = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"Windows-1252")
+        .unwrap();
+    let custom_a = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomA")
+        .unwrap();
+    let custom_b = arena
+        .push_symbol_with_encoding_name(b"caf\xe9".to_vec(), b"CustomB")
+        .unwrap();
     let (v1, v2, v3) = (arena.push_fixnum(1), arena.push_fixnum(2), arena.push_fixnum(3));
     let hash = arena.push_hash(&[(iso, v1), (win, v2), (custom_a, v3)], None).unwrap();
 
@@ -889,4 +893,132 @@ fn class_and_identity_setters_edit_a_wrappers_body_and_empty_encoding_is_refused
     assert!(!arena.set_encoding_name(wrapped_bytes, b""));
     assert!(arena.set_user_defined(wrapped_bytes, b"Dumpy".to_vec()));
     assert!(marshal_rs::ValueRef::new(&arena, wrapped_bytes).is_user_defined());
+}
+
+#[test]
+fn retagging_non_ascii_symbol_to_binary_on_ruby_1_9_wraps_it() {
+    let mut arena = Arena::builder_for(RubyVersion::V1_9_3);
+    let sym = arena.push_symbol("é".as_bytes().to_vec());
+    assert!(arena.set_encoding(sym, marshal_rs::ENCODING_ASCII_8BIT));
+    assert!(arena.set_root(sym));
+    let dumped = dump(&arena);
+    let reloaded = marshal_rs::load_as(&dumped, RubyVersion::V1_9_3).expect("Ruby 1.9.3 must load retagged symbol");
+    assert_eq!(dump(&reloaded), dumped);
+}
+
+#[test]
+fn dump_into_appends_multiple_arenas() {
+    let mut first = Arena::builder();
+    let one = first.push_fixnum(1);
+    assert!(first.set_root(one));
+    let mut second = Arena::builder();
+    let two = second.push_fixnum(2);
+    assert!(second.set_root(two));
+
+    let mut combined = Vec::new();
+    marshal_rs::dump::dump_into(&first, &mut combined);
+    marshal_rs::dump::dump_into(&second, &mut combined);
+    let loaded = marshal_rs::load_many(&combined).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(ValueRef::new(&loaded[0], loaded[0].root()).as_i64(), Some(1));
+    assert_eq!(ValueRef::new(&loaded[1], loaded[1].root()).as_i64(), Some(2));
+}
+
+#[test]
+fn hash_columns_match_pairs_and_refuse_uneven_or_foreign_ids() {
+    let mut arena = Arena::builder();
+    let (one, two) = (arena.push_fixnum(1), arena.push_fixnum(2));
+    let by_columns = arena.push_hash_columns(&[one, two], &[two, one], Some(one)).unwrap();
+    let by_pairs = arena.push_hash(&[(one, two), (two, one)], Some(one)).unwrap();
+    arena.set_root(by_columns);
+    let first = dump(&arena);
+    arena.set_root(by_pairs);
+    assert_eq!(first, dump(&arena));
+    assert!(arena.push_hash_columns(&[one], &[], None).is_none());
+    assert!(arena.push_hash_columns(&[one], &[9999], None).is_none());
+}
+
+/// Two containers grown in turn, checked against a `Vec` model: neither may touch the other's slots.
+#[test]
+fn inserting_and_removing_keeps_containers_apart() {
+    let mut arena = Arena::builder();
+    let ids: Vec<_> = (0..200).map(|n| arena.push_fixnum(n)).collect();
+    let arrays = [arena.push_array(&ids[..3]).unwrap(), arena.push_array(&[]).unwrap()];
+    let default = arena.push_bool(true);
+    let hash = arena.push_hash(&[(ids[0], ids[1])], Some(default)).unwrap();
+    let object = arena
+        .push_object(b"Foo".to_vec(), &[(b"@a".to_vec(), ids[1]), (b"@b".to_vec(), ids[2])])
+        .unwrap();
+    let mut models = [ids[..3].to_vec(), vec![]];
+    let mut pairs = vec![(ids[0], ids[1])];
+
+    for step in 0..180 {
+        for (&array, model) in arrays.iter().zip(&mut models) {
+            let at = step * 7 % (model.len() + 1);
+            if step % 5 == 4 {
+                let count = (model.len() - at).min(step % 3);
+                assert!(arena.remove_array_values(array, at, count));
+                model.drain(at..at + count);
+            } else {
+                let values = &ids[step..step + step % 4];
+                assert!(arena.insert_array_values(array, at, values));
+                model.splice(at..at, values.iter().copied());
+            }
+        }
+        if step % 4 == 3 {
+            let at = step % pairs.len();
+            assert_eq!(arena.remove_hash_entry(hash, at), Some(pairs.remove(at)));
+        } else {
+            let at = step % (pairs.len() + 1);
+            assert!(arena.insert_hash_entry(hash, at, ids[step], ids[step + 1]));
+            pairs.insert(at, (ids[step], ids[step + 1]));
+        }
+        for (&array, model) in arrays.iter().zip(&models) {
+            assert!(
+                ValueRef::new(&arena, array)
+                    .array()
+                    .map(|v| v.id())
+                    .eq(model.iter().copied())
+            );
+        }
+        let entries = ValueRef::new(&arena, hash).entries();
+        assert!(entries.map(|(k, v)| (k.id(), v.id())).eq(pairs.iter().copied()));
+        assert_eq!(
+            ValueRef::new(&arena, hash).default_value().map(|v| v.id()),
+            Some(default)
+        );
+    }
+
+    assert_eq!(arena.remove_member(object, b"a"), Some(ids[1]));
+    assert_eq!(arena.remove_member(object, b"a"), None);
+    assert!(arena.push_extra_ivar(object, b"@c", ids[3]));
+    let names: Vec<_> = ValueRef::new(&arena, object)
+        .members()
+        .map(|(name, v)| (name, v.id()))
+        .collect();
+    assert_eq!(names, [(&b"@b"[..], ids[2]), (&b"@c"[..], ids[3])]);
+
+    let root = arena.push_array(&[arrays[0], arrays[1], hash, object]).unwrap();
+    assert!(arena.set_root(root));
+    let dumped = dump(&arena);
+    assert_eq!(dump(&load(&dumped).unwrap()), dumped);
+}
+
+#[test]
+fn inserting_and_removing_refuses_bad_targets() {
+    let mut arena = Arena::builder();
+    let one = arena.push_fixnum(1);
+    let array = arena.push_array(&[one]).unwrap();
+    let hash = arena.push_hash(&[(one, one)], None).unwrap();
+    assert!(!arena.insert_array_values(array, 2, &[one]));
+    assert!(!arena.insert_array_values(array, 0, &[99]));
+    assert!(!arena.insert_array_values(hash, 0, &[one]));
+    assert!(!arena.insert_array_values(99, 0, &[]));
+    assert!(!arena.remove_array_values(array, 0, 2));
+    assert!(!arena.remove_array_values(array, 1, usize::MAX));
+    assert!(!arena.insert_hash_entry(hash, 2, one, one));
+    assert!(!arena.insert_hash_entry(hash, 0, one, 99));
+    assert!(!arena.insert_hash_entry(array, 0, one, one));
+    assert_eq!(arena.remove_hash_entry(hash, 1), None);
+    assert_eq!(arena.remove_member(array, b"a"), None);
 }

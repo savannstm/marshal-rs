@@ -1,8 +1,33 @@
 //! Marshal wire-format constants and the packed-integer codec. `no_std` and allocation-free.
+//!
+//! [`encode_int`] and [`decode_int`] convert packed integers, and [`Tag`] names each value's lead byte.
+//!
+//! ```
+//! use marshal_rs::wire::{decode_int, encode_int, packed_int_tail_len};
+//!
+//! let mut buffer = [0; 5];
+//! let bytes = encode_int(300, &mut buffer);
+//! assert_eq!(bytes, [2, 0x2c, 0x01]);
+//!
+//! let lead = bytes[0] as i8;
+//! assert_eq!(packed_int_tail_len(lead), 2);
+//! assert_eq!(decode_int(lead, &bytes[1..]), 300);
+//! ```
 
 /// Marshal format version this crate reads and writes (4.8).
 pub const MAJOR_VERSION: u8 = 4;
 pub const MINOR_VERSION: u8 = 8;
+
+/// The largest length, count or index a stream can hold: a packed `i32`. The builders panic on a longer payload, so
+/// bindings check against this first.
+pub const MAX_LEN: usize = i32::MAX as usize;
+
+/// Whether `len` can be written as a length, count or index. The one check every binding makes before calling a
+/// [`crate::writer::Writer`] method, which panics otherwise.
+#[must_use]
+pub const fn fits_len(len: usize) -> bool {
+    len <= MAX_LEN
+}
 
 /// A Ruby whose conventions a load or a build can follow. Every one reads and writes format 4.8.
 ///
@@ -22,6 +47,39 @@ pub enum RubyVersion {
 }
 
 impl RubyVersion {
+    /// Every version, oldest first. New versions are appended: the C API takes an index into this list.
+    pub const ALL: [Self; 8] = [
+        Self::V1_8_1,
+        Self::V1_8_7,
+        Self::V1_9_2,
+        Self::V1_9_3,
+        Self::V2_7,
+        Self::V3_3,
+        Self::V3_4,
+        Self::V4_0,
+    ];
+
+    /// The version's name as the bindings spell it: `1.8.1`, `2.7`, `4.0`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::V1_8_1 => "1.8.1",
+            Self::V1_8_7 => "1.8.7",
+            Self::V1_9_2 => "1.9.2",
+            Self::V1_9_3 => "1.9.3",
+            Self::V2_7 => "2.7",
+            Self::V3_3 => "3.3",
+            Self::V3_4 => "3.4",
+            Self::V4_0 => "4.0",
+        }
+    }
+
+    /// The version [`Self::name`] gives that name to.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|version| version.name() == name)
+    }
+
     /// Ruby 1.8: strings and symbols have no encodings.
     #[inline]
     pub(crate) const fn is_1_8(self) -> bool {
@@ -118,7 +176,6 @@ pub const REGEXP_EXTENDED: u8 = 1 << 1;
 pub const REGEXP_MULTILINE: u8 = 1 << 2;
 
 /// Decodes a packed integer from its leading byte and `tail`. Callers must size `tail` via [`packed_int_tail_len`].
-#[allow(clippy::cast_sign_loss)]
 #[inline]
 #[must_use]
 pub fn decode_int(lead: i8, tail: &[u8]) -> i32 {
@@ -147,7 +204,6 @@ pub fn decode_int(lead: i8, tail: &[u8]) -> i32 {
 }
 
 /// Extra bytes [`decode_int`] needs after `lead`.
-#[allow(clippy::cast_sign_loss)]
 #[inline]
 #[must_use]
 pub const fn packed_int_tail_len(lead: i8) -> usize {
@@ -160,7 +216,6 @@ pub const fn packed_int_tail_len(lead: i8) -> usize {
 
 /// Encode a Marshal packed integer into `buf` (which must be at least 5
 /// bytes), returning the slice actually written.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
 #[inline]
 #[must_use]
 pub fn encode_int(value: i32, buf: &mut [u8; 5]) -> &[u8] {

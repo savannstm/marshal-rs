@@ -1,7 +1,6 @@
-//! Streams the fuzz targets found. Each must load and dump back to the same bytes.
 #![cfg(feature = "alloc")]
 
-use marshal_rs::{dump, load};
+use marshal_rs::{Arena, ENCODING_ASCII_8BIT, ENCODING_US_ASCII, ENCODING_UTF_8, RubyVersion, dump, load, load_as};
 
 /// `[bignum, I e:D u"\xc3\xa9" with encoding "Bogus", link to object 3]`. The `u` value sits inside an `I` wrap and an
 /// `e` extension, so Ruby numbers it after its ivars: object 2 is the encoding name, object 3 the `u` value, and the
@@ -226,4 +225,73 @@ fn convert_to_refuses_a_class_tag_that_names_no_encoding() {
     assert!(arena.convert_to(RubyVersion::V4_0, None).is_err());
     arena.convert_to(RubyVersion::V2_7, None).expect("2.7 drops the tag");
     load_as(&dump(&arena), RubyVersion::V2_7).expect("own output loads");
+}
+
+/// Two symbols that end up with the same name and encoding are one symbol on the wire. Retagging the second to
+/// ASCII-8BIT leaves two arena symbols that write `:A`, and the dump must write it once, as a link, so that a reload
+/// dumps the same bytes.
+#[test]
+fn symbols_that_write_the_same_name_are_written_once() {
+    let mut arena = Arena::builder();
+    let first = arena
+        .push_symbol_with_encoding(b"A".to_vec(), ENCODING_UTF_8)
+        .expect("a valid encoding");
+    let second = arena
+        .push_symbol_with_encoding(b"A".to_vec(), ENCODING_US_ASCII)
+        .expect("a valid encoding");
+    assert!(arena.set_encoding(second, ENCODING_ASCII_8BIT));
+    let root = arena.push_array(&[first, second]).expect("an array");
+    assert!(arena.set_root(root));
+
+    let dumped = dump(&arena);
+    let reloaded = load(&dumped).expect("the dump loads");
+    assert_eq!(dump(&reloaded), dumped);
+}
+
+/// A 1.8 arena writes every symbol bare, so a symbol named `encoding` is the same one the dump writes for a regexp's
+/// custom encoding, and the second must be a link.
+#[test]
+fn a_symbol_written_bare_is_one_symbol_with_the_encoding_tag_name() {
+    let mut arena = Arena::builder_for(RubyVersion::V1_8_1);
+    let regexp = arena.push_regexp_with_encoding_name(b"A".to_vec(), 0, b"Bogus");
+    let symbol = arena
+        .push_symbol_with_encoding(b"encoding".to_vec(), ENCODING_UTF_8)
+        .expect("a valid encoding");
+    let root = arena.push_array(&[regexp, symbol]).expect("an array");
+    assert!(arena.set_root(root));
+
+    let dumped = dump(&arena);
+    let reloaded = load_as(&dumped, RubyVersion::V1_8_1).expect("the dump loads");
+    assert_eq!(dump(&reloaded), dumped);
+}
+
+/// From 2.7 a class reference takes one tag, so a second `encoding` replaces the first instead of making two.
+#[test]
+fn a_repeated_class_encoding_replaces_the_first() {
+    let mut arena = Arena::builder_for(RubyVersion::V3_3);
+    let class = arena.push_class(b"A".to_vec()).expect("a class");
+    let first = arena.push_bytes(b"Shift_JIS".to_vec());
+    let second = arena.push_bytes(b"UTF-8".to_vec());
+    assert!(arena.push_extra_ivar(class, b"encoding", first));
+    assert!(arena.push_extra_ivar(class, b"encoding", second));
+    assert!(arena.set_root(class));
+
+    let dumped = dump(&arena);
+    let reloaded = load_as(&dumped, RubyVersion::V3_3).expect("the dump loads");
+    assert_eq!(dump(&reloaded), dumped);
+}
+
+/// A `_dump` value inside its own instance variables dumps as nil, which is no encoding name, so the builder keeps
+/// such a value from being one, whichever way round it is built.
+#[test]
+fn a_dump_value_is_not_an_encoding_name() {
+    let mut arena = Arena::builder_for(RubyVersion::V1_9_3);
+    let class = arena.push_class(b"A".to_vec()).expect("a class");
+    let name = arena.push_bytes(b"UTF-8".to_vec());
+    assert!(arena.push_extra_ivar(class, b"encoding", name));
+    assert!(!arena.set_user_defined(name, b"B".to_vec()));
+
+    let dumped_name = arena.push_bytes(b"UTF-8".to_vec());
+    assert!(arena.set_user_defined(dumped_name, b"B".to_vec()));
+    assert!(!arena.push_extra_ivar(class, b"encoding", dumped_name));
 }

@@ -6,11 +6,19 @@ use std::{
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let dir = args.next().expect("usage: fixture_check <dir> [out_dir]");
+    let root = args.next().expect("usage: fixture_check <file-or-dir> [out_dir]");
     let out_dir = args.next().map(PathBuf::from);
+    let root_path = Path::new(&root);
 
     let mut files = Vec::new();
-    collect(Path::new(&dir), &mut files);
+    if root_path.is_file() {
+        files.push(root_path.to_path_buf());
+    } else if root_path.is_dir() {
+        collect(root_path, &mut files);
+    } else {
+        eprintln!("fixture_check: {root}: no such file or directory");
+        std::process::exit(1);
+    }
     files.sort();
 
     let mut ok_exact = 0;
@@ -35,7 +43,12 @@ fn main() {
                     );
                 }
                 if let Some(out_dir) = &out_dir {
-                    let rel = path.strip_prefix(&dir).unwrap_or(path);
+                    let rel = path
+                        .strip_prefix(&root)
+                        .ok()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .or_else(|| path.file_name().map(Path::new))
+                        .unwrap_or(path);
                     let dest = out_dir.join(rel);
                     fs::create_dir_all(dest.parent().unwrap()).unwrap();
                     fs::write(dest, &redumped).unwrap();

@@ -64,6 +64,10 @@ fn errors_carry_a_code_and_an_offset() {
     let not_an_envelope = JSON::parse(r#"{"__value":[1]}"#).unwrap();
     let error = plain::dump(not_an_envelope).unwrap_err();
     assert_eq!(get(&error, "code").as_string().as_deref(), Some("invalid_envelope"));
+
+    // A value that refers back to itself is valid Marshal with no JS form.
+    let error = plain::load(b"\x04\x08[\x06@\x00").unwrap_err();
+    assert_eq!(get(&error, "code").as_string().as_deref(), Some("unserializable"));
 }
 
 #[wasm_bindgen_test]
@@ -179,4 +183,70 @@ fn a_version_decides_what_loads_and_what_is_written() {
     let empty_symbol = plain::load(b"\x04\x08:\x00").unwrap();
     let error = marshal_rs_wasm::dump(empty_symbol, Some("1.8.1".into()), None).unwrap_err();
     assert_eq!(get(&error, "code").as_string().as_deref(), Some("unconvertible"));
+}
+
+#[wasm_bindgen_test]
+fn token_reader_and_writer_round_trip_and_check_errors() {
+    let mut writer = marshal_rs_wasm::TokenWriter::new();
+    writer.header();
+    writer.array_header(2).unwrap();
+    writer.fixnum(1);
+    writer.symbol(b"a").unwrap();
+    assert!(writer.array_header(0x8000_0000).is_err());
+    let bytes = writer.finish();
+    assert_eq!(bytes, b"\x04\x08[\x07i\x06:\x06a");
+
+    let mut reader = marshal_rs_wasm::TokenReader::new(bytes).unwrap();
+    let arr = reader.next().unwrap();
+    assert_eq!(get(&arr, "type").as_string().as_deref(), Some("array"));
+    let num = reader.next().unwrap();
+    assert_eq!(get(&num, "type").as_string().as_deref(), Some("fixnum"));
+    let sym = reader.next().unwrap();
+    assert_eq!(get(&sym, "type").as_string().as_deref(), Some("symbol"));
+
+    let err1 = reader.next().unwrap_err();
+    assert_eq!(get(&err1, "code").as_string().as_deref(), Some("unexpected_eof"));
+    let err2 = reader.next().unwrap_err();
+    assert_eq!(get(&err2, "code").as_string().as_deref(), Some("unexpected_eof"));
+}
+
+#[wasm_bindgen_test]
+fn an_ivar_count_follows_the_value_it_wraps() {
+    let mut reader = marshal_rs_wasm::TokenReader::new(b"\x04\x08I\"\x06a\x06:\x06ET".to_vec()).unwrap();
+    let kind = |token: &JsValue| get(token, "type").as_string().unwrap();
+    assert_eq!(kind(&reader.next().unwrap()), "ivar");
+    assert_eq!(kind(&reader.next().unwrap()), "string");
+    assert_eq!(reader.next_ivar_count().unwrap(), 1);
+    assert_eq!(kind(&reader.next().unwrap()), "symbol");
+    assert_eq!(kind(&reader.next().unwrap()), "true");
+}
+
+#[wasm_bindgen_test]
+fn every_token_the_writer_writes_reads_back() {
+    let mut writer = marshal_rs_wasm::TokenWriter::new();
+    writer.header();
+    writer.array_header(8).unwrap();
+    writer.nil();
+    writer.bool(true);
+    writer.bignum(false, &[0, 0, 0, 0, 1]).unwrap();
+    writer.float(b"1.5").unwrap();
+    writer.string(b"a").unwrap();
+    writer.regexp(b"a", 0).unwrap();
+    writer.hash_header(0, false).unwrap();
+    writer.object_link(1).unwrap();
+    let mut reader = marshal_rs_wasm::TokenReader::new(writer.finish()).unwrap();
+    for expected in [
+        "array", "nil", "true", "bignum", "float", "string", "regexp", "hash", "link",
+    ] {
+        assert_eq!(
+            get(&reader.next().unwrap(), "type").as_string().as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+fn a_regexp_source_may_be_base64_text() {
+    let regexp = JSON::parse(r#"{"__type":"regexp","__value":["YWI=",0]}"#).unwrap();
+    assert_eq!(plain::dump(regexp).unwrap(), b"\x04\x08/\x07ab\x00");
 }

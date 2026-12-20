@@ -1,6 +1,14 @@
 //! Writes an [`Arena`] back to a Marshal byte stream.
 //!
 //! Traversal uses an explicit work stack: a hostile input can nest as deep as its length, so recursion would overflow.
+//!
+//! ```
+//! use marshal_rs::{dump, load};
+//!
+//! let bytes = b"\x04\x08[\x07i\x06T";
+//! assert_eq!(dump(&load(bytes)?), bytes);
+//! # Ok::<(), marshal_rs::ReadError>(())
+//! ```
 
 use crate::{
     arena::{Arena, Flags, Kind, Node, SymId, ValueId},
@@ -11,14 +19,23 @@ use alloc::{collections::BTreeMap, vec::Vec};
 /// Serializes `arena` back to Marshal bytes. Infallible: the builder rejects ids that are not nodes of the arena.
 #[must_use]
 pub fn dump(arena: &Arena<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    dump_into(arena, &mut out);
+    out
+}
+
+/// Appends the Marshal 4.8 bytes for `arena` directly into `out`.
+pub fn dump_into(arena: &Arena<'_>, out: &mut Vec<u8>) {
+    out.reserve(arena.nodes.len() * 8 + 64);
     let mut name_nodes = BTreeMap::new();
     for &id in &arena.name_nodes {
         name_nodes.entry(arena.blob(arena.node(id).a)).or_insert(id);
     }
     let mut dumper = Dumper {
-        writer: Writer::new(Vec::with_capacity(arena.nodes.len() * 8 + 64)),
+        writer: Writer::new(out),
         arena,
         sym_link: alloc::vec![u32::MAX; arena.symbols.len()],
+        symbol_links: BTreeMap::new(),
         obj_link: alloc::vec![u32::MAX; arena.nodes.len()],
         next_sym: 0,
         next_obj: 0,
@@ -27,16 +44,22 @@ pub fn dump(arena: &Arena<'_>) -> Vec<u8> {
         encoding_names: BTreeMap::new(),
         name_nodes,
         work: Vec::new(),
+        float_text: Vec::new(),
     };
     let _: Result<(), core::convert::Infallible> = dumper.writer.write_header();
     dumper.write_value(arena.root());
-    dumper.writer.into_inner()
 }
 
-struct Dumper<'r, 'a> {
-    writer: Writer<Vec<u8>>,
+/// A symbol as written: its bytes, encoding, custom encoding name and whether it has a `TYPE_IVAR` wrapper.
+type SymbolKey<'r> = (&'r [u8], u8, Option<&'r [u8]>, bool);
+
+struct Dumper<'o, 'r, 'a> {
+    writer: Writer<&'o mut Vec<u8>>,
     arena: &'r Arena<'a>,
     sym_link: Vec<u32>,
+    /// Table index of each symbol as written: two arena symbols that write the same bytes are one symbol, so the
+    /// repeat is a link.
+    symbol_links: BTreeMap<SymbolKey<'r>, u32>,
     obj_link: Vec<u32>,
     next_sym: u32,
     next_obj: u32,
@@ -49,6 +72,8 @@ struct Dumper<'r, 'a> {
     /// The first of the arena's `name_nodes` for each name.
     name_nodes: BTreeMap<&'r [u8], ValueId>,
     work: Vec<Work>,
+    /// Scratch for the text of the float being written.
+    float_text: Vec<u8>,
 }
 
 /// One pending write. Items are popped in the order the wire format wants them, so a container
@@ -66,7 +91,7 @@ enum Work {
     Number(ValueId),
 }
 
-impl<'r> Dumper<'r, '_> {
+impl<'r> Dumper<'_, 'r, '_> {
     /// The `obj_link` of a value being written that has no number yet.
     const UNFINISHED: u32 = u32::MAX - 1;
 
@@ -91,20 +116,34 @@ impl<'r> Dumper<'r, '_> {
     }
 
     fn write_symbol_ref(&mut self, sym: SymId) {
-        let slot = &mut self.sym_link[sym as usize];
-        if *slot != u32::MAX {
-            let _ = self.writer.write_symbol_link(*slot);
+        let existing = self.sym_link[sym as usize];
+        if existing != u32::MAX {
+            let _ = self.writer.write_symbol_link(existing);
+            return;
+        }
+        let arena = self.arena;
+        let bytes = arena.symbol_bytes(sym);
+        // A symbol's encoding is written as a `TYPE_IVAR` wrapper, or bare when it has none. Ruby 1.8 has no
+        // wrapper, and refuses one on a name, so a 1.8 arena writes every symbol bare.
+        let encoding = arena.symbol_encoding(sym);
+        let legacy = arena.version().is_some_and(crate::wire::RubyVersion::is_1_8);
+        let tagged = !legacy && encoding != crate::encoding::ENCODING_ASCII_8BIT;
+        let wrapped = !legacy && (tagged || arena.symbol_wrapped(sym));
+        // Only a tagged symbol writes its encoding, so a bare one is keyed without it.
+        let key = if tagged {
+            (bytes, encoding, arena.symbol_custom_encoding(sym), wrapped)
+        } else {
+            (bytes, crate::encoding::ENCODING_ASCII_8BIT, None, wrapped)
+        };
+        if let Some(&idx) = self.symbol_links.get(&key) {
+            self.sym_link[sym as usize] = idx;
+            let _ = self.writer.write_symbol_link(idx);
             return;
         }
         let idx = self.next_sym;
         self.next_sym += 1;
-        *slot = idx;
-        let arena = self.arena;
-        let bytes = arena.symbol_bytes(sym);
-        // A symbol's encoding is written as a `TYPE_IVAR` wrapper, or bare when it has none.
-        let encoding = arena.symbol_encoding(sym);
-        let tagged = encoding != crate::encoding::ENCODING_ASCII_8BIT;
-        let wrapped = tagged || arena.symbol_wrapped(sym);
+        self.sym_link[sym as usize] = idx;
+        self.symbol_links.insert(key, idx);
         if wrapped {
             let _ = self.writer.write_ivar_wrap_tag();
         }
@@ -119,7 +158,7 @@ impl<'r> Dumper<'r, '_> {
 
     // One exhaustive match is clearer than splitting it. The `as _` casts on `node.a`/`node.b` reinterpret
     // packed payload bits (fixnum bits, encoding and option bytes); they do not narrow ranges.
-    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[allow(clippy::too_many_lines)]
     fn write_node(&mut self, id: ValueId) {
         let node = *self.arena.node(id);
 
@@ -197,7 +236,6 @@ impl<'r> Dumper<'r, '_> {
             return;
         }
 
-        let mut class_written = false;
         if node.flags.contains(Flags::USER_CLASS) {
             let _ = self.writer.write_uclass_tag();
             self.write_symbol_ref(node.class);
@@ -205,7 +243,6 @@ impl<'r> Dumper<'r, '_> {
                 let _ = self.writer.write_uclass_tag();
                 self.write_fixed_symbol(2, b"Hash");
             }
-            class_written = true;
         } else if node.flags.contains(Flags::USER_DEFINED) {
             self.write_class_name_tag(crate::wire::Tag::UserDef, node.class);
             let _ = self.writer.write_chunk(self.arena.blob(node.a));
@@ -244,12 +281,15 @@ impl<'r> Dumper<'r, '_> {
             }
 
             Kind::Float => {
-                let (mut text, tail) = self.arena.float_dump(id);
-                if let Some(tail) = tail {
+                // One buffer for every float, so that each costs no allocation.
+                let mut text = core::mem::take(&mut self.float_text);
+                text.clear();
+                if let Some(tail) = self.arena.float_dump_into(id, &mut text) {
                     text.push(0);
                     text.extend_from_slice(&tail);
                 }
                 let _ = self.writer.write_float(&text);
+                self.float_text = text;
             }
 
             // Same wire shape as `Bytes`; only the outer ivar wrap and trailing pair differ.
@@ -286,34 +326,26 @@ impl<'r> Dumper<'r, '_> {
             }
 
             Kind::Struct => {
-                if !class_written {
-                    let _ = self.writer.write_tag(crate::wire::Tag::Struct);
-                    self.write_symbol_ref(node.class);
-                }
+                let _ = self.writer.write_tag(crate::wire::Tag::Struct);
+                self.write_symbol_ref(node.class);
                 let _ = self.writer.write_len(node.b);
                 self.push_members(node.a, node.b);
             }
 
             Kind::Object => {
-                if !class_written {
-                    let _ = self.writer.write_tag(crate::wire::Tag::Object);
-                    self.write_symbol_ref(node.class);
-                }
+                let _ = self.writer.write_tag(crate::wire::Tag::Object);
+                self.write_symbol_ref(node.class);
                 let _ = self.writer.write_len(node.b);
                 self.push_members(node.a, node.b);
             }
 
             Kind::Class => {
-                if !class_written {
-                    let _ = self.writer.write_class_name(self.arena.blob(node.a));
-                }
+                let _ = self.writer.write_class_name(self.arena.blob(node.a));
             }
 
             Kind::Module => {
-                if !class_written {
-                    let old = node.flags.contains(Flags::OLD_MODULE);
-                    let _ = self.writer.write_module_name(self.arena.blob(node.a), old);
-                }
+                let old = node.flags.contains(Flags::OLD_MODULE);
+                let _ = self.writer.write_module_name(self.arena.blob(node.a), old);
             }
         }
     }
@@ -323,7 +355,6 @@ impl<'r> Dumper<'r, '_> {
             Kind::Nil => drop(self.writer.write_nil()),
             Kind::True => drop(self.writer.write_bool(true)),
             Kind::False => drop(self.writer.write_bool(false)),
-            #[allow(clippy::cast_possible_wrap)]
             Kind::Fixnum => drop(self.writer.write_fixnum(payload as i32)),
             Kind::Symbol => self.write_symbol_ref(payload),
             _ => unreachable!("not a scalar kind"),
@@ -346,14 +377,14 @@ impl<'r> Dumper<'r, '_> {
 
     /// Writes the ivar count and pairs that follow an outer `TYPE_IVAR` wrap: the encoding pair, if
     /// any, then the value's other instance variables (their names and values are queued).
-    #[allow(clippy::cast_possible_truncation)] // the count is at most the number of nodes
     fn write_trailing_ivars(&mut self, encoding_id: Option<u8>, target: ValueId) {
         let extras = self.arena.extra_ivars_of(target);
         let _ = self
             .writer
             .write_len(usize::from(encoding_id.is_some()) as u32 + extras.len() as u32);
         if let Some(encoding_id) = encoding_id {
-            self.write_trailing_encoding_ivar(encoding_id, target);
+            let arena = self.arena;
+            self.write_encoding_ivar(encoding_id, arena.custom_encoding_of(target));
         }
         for &(_, name, value) in extras.iter().rev() {
             self.work.push(Work::Value(value));
@@ -361,28 +392,20 @@ impl<'r> Dumper<'r, '_> {
         }
     }
 
-    /// Writes the single trailing ivar pair that follows an outer `TYPE_IVAR` wrap for a
-    /// `Kind::Str`/encoding-tagged `Kind::Regexp` value. `target` is the wrapped value's own id, needed to look
-    /// up a [`crate::encoding::ENCODING_CUSTOM`] name.
-    fn write_trailing_encoding_ivar(&mut self, encoding_id: u8, target: ValueId) {
-        let arena = self.arena;
-        self.write_encoding_ivar(encoding_id, arena.custom_encoding_of(target));
-    }
-
     /// The encoding pair of a string, regexp or symbol: `:E => true/false` for UTF-8/US-ASCII, otherwise
     /// `:encoding => "<name>"`. The name is written once per stream and linked afterwards.
     fn write_encoding_ivar(&mut self, encoding_id: u8, custom: Option<&'r [u8]>) {
         match encoding_id {
             crate::encoding::ENCODING_UTF_8 => {
-                self.write_symbol_of_e();
+                self.write_fixed_symbol(0, b"E");
                 let _ = self.writer.write_bool(true);
             }
             crate::encoding::ENCODING_US_ASCII => {
-                self.write_symbol_of_e();
+                self.write_fixed_symbol(0, b"E");
                 let _ = self.writer.write_bool(false);
             }
             id => {
-                self.write_symbol_of_encoding();
+                self.write_fixed_symbol(1, b"encoding");
                 let name = if id == crate::encoding::ENCODING_CUSTOM {
                     custom.unwrap_or(b"")
                 } else {
@@ -409,25 +432,24 @@ impl<'r> Dumper<'r, '_> {
 
     /// Writes a fixed ASCII symbol (`E`, `encoding`), sharing the arena's own `SymId` when present so both uses
     /// deduplicate to one symbol-table slot, or falling back to a small local cache otherwise.
-    fn write_fixed_symbol(&mut self, slot: usize, name: &[u8]) {
+    fn write_fixed_symbol(&mut self, slot: usize, name: &'static [u8]) {
         if let Some(sym) = self.fixed_syms[slot] {
             self.write_symbol_ref(sym);
             return;
         }
         if self.fixed_symbol_links[slot] == u32::MAX {
-            self.fixed_symbol_links[slot] = self.next_sym;
-            self.next_sym += 1;
-            let _ = self.writer.write_symbol_new(name);
-        } else {
-            let _ = self.writer.write_symbol_link(self.fixed_symbol_links[slot]);
+            // An arena symbol that writes bare as this name, as every symbol of a 1.8 arena does, is the same one.
+            let key = (name, crate::encoding::ENCODING_ASCII_8BIT, None, false);
+            if let Some(&idx) = self.symbol_links.get(&key) {
+                self.fixed_symbol_links[slot] = idx;
+            } else {
+                self.fixed_symbol_links[slot] = self.next_sym;
+                self.symbol_links.insert(key, self.next_sym);
+                self.next_sym += 1;
+                let _ = self.writer.write_symbol_new(name);
+                return;
+            }
         }
-    }
-
-    fn write_symbol_of_e(&mut self) {
-        self.write_fixed_symbol(0, b"E");
-    }
-
-    fn write_symbol_of_encoding(&mut self) {
-        self.write_fixed_symbol(1, b"encoding");
+        let _ = self.writer.write_symbol_link(self.fixed_symbol_links[slot]);
     }
 }

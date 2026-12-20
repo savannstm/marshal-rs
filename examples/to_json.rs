@@ -4,14 +4,14 @@ use marshal_rs::{Arena, load};
 
 fn main() {
     let mut args = env::args().skip(1);
-    let input = args.next().expect("usage: yaml <input> <output.yaml>");
-    let output = args.next().expect("usage: yaml <input> <output.yaml>");
+    let input = args.next().expect("usage: to_json <input> <output.json>");
+    let output = args.next().expect("usage: to_json <input> <output.json>");
 
     let bytes = fs::read(&input).expect("read input");
     let arena: Arena = load(&bytes).expect("valid Marshal data");
 
-    let yaml = yaml_serde::to_string(&arena).expect("serialize to YAML");
-    fs::write(&output, yaml).expect("write output");
+    let json = serde_json::to_string_pretty(&arena).expect("serialize to JSON");
+    fs::write(&output, json).expect("write output");
 
     println!("wrote {output} (from {} bytes of Marshal data)", bytes.len());
 }
