@@ -67,7 +67,7 @@ jobs:
 
           Download the wheel for your platform and run `python -m pip install ./<wheel-filename>.whl`.
 
-          Each package includes LICENSE.md. `SHA256SUMS.txt` lists their SHA-256 checksums. All changes: [CHANGELOG.md](https://github.com/@REPO@/blob/@TAG@/CHANGELOG.md)
+          C and WASM archives include LICENSE.md. Python wheels include LICENSE.txt. `SHA256SUMS.txt` lists their SHA-256 checksums. All changes: [CHANGELOG.md](https://github.com/@REPO@/blob/@TAG@/CHANGELOG.md)
           EOF
           sed -i "s|@REPO@|$GH_REPO|g; s|@TAG@|$TAG|g" notes.md
           # The `dist-*` archives are built by the CI run that passed.

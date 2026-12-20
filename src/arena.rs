@@ -1792,6 +1792,110 @@ impl Arena<'_> {
         Some(self.swap_member(idx, |arena| arena.push_bool(value)))
     }
 
+    /// Replaces `removed` slots of `id`'s run in `children`, from `at`, with `inserted`. `total` is the run's length in
+    /// slots. A run that grows past its room moves to the end, with room up to the next power of two, so that growing
+    /// several containers in turn costs linear memory.
+    fn splice_children(&mut self, id: ValueId, total: usize, at: usize, removed: usize, inserted: &[ValueId]) {
+        let node = self.nodes[id as usize];
+        let mut start = node.a as usize;
+        let new_total = total - removed + inserted.len();
+        if new_total > total {
+            // A rounded run has room up to the next power of two of any length it had, so shrinking keeps that true.
+            let has_room = node.bits & Node::ROUNDED_RUN != 0 && new_total <= total.next_power_of_two();
+            if !has_room {
+                if start + total == self.children.len() {
+                    self.children.resize(start + new_total, 0);
+                    self.nodes[id as usize].bits &= !Node::ROUNDED_RUN;
+                } else {
+                    let moved = self.reserve_children(new_total.next_power_of_two()) as usize;
+                    self.children.copy_within(start..start + total, moved);
+                    start = moved;
+                    self.nodes[id as usize].a = moved as u32;
+                    self.nodes[id as usize].bits |= Node::ROUNDED_RUN;
+                }
+            }
+        }
+        let at = start + at;
+        self.children
+            .copy_within(at + removed..start + total, at + inserted.len());
+        self.children[at..at + inserted.len()].copy_from_slice(inserted);
+    }
+
+    /// Inserts `values` into the array `id` before element `index` (its length to append). `false`, changing nothing,
+    /// if `id` is not an `Array`, `index` is past its end, or a value is not a node of this arena.
+    pub fn insert_array_values(&mut self, id: ValueId, index: usize, values: &[ValueId]) -> bool {
+        let id = self.resolve(id);
+        let Some(&node) = self.nodes.get(id as usize) else {
+            return false;
+        };
+        let len = node.b as usize;
+        if node.kind != Kind::Array || index > len || !values.iter().all(|&value| self.contains(value)) {
+            return false;
+        }
+        self.splice_children(id, len, index, 0, values);
+        self.nodes[id as usize].b = (len + values.len()) as u32;
+        true
+    }
+
+    /// Removes `count` elements of the array `id` from `index`. The values stay in the arena. `false`, changing
+    /// nothing, if `id` is not an `Array` or the range leaves it.
+    pub fn remove_array_values(&mut self, id: ValueId, index: usize, count: usize) -> bool {
+        let id = self.resolve(id);
+        let Some(&node) = self.nodes.get(id as usize) else {
+            return false;
+        };
+        let len = node.b as usize;
+        if node.kind != Kind::Array || index > len || count > len - index {
+            return false;
+        }
+        self.splice_children(id, len, index, count, &[]);
+        self.nodes[id as usize].b = (len - count) as u32;
+        true
+    }
+
+    /// The slots a `Hash` node uses: its pairs, and the default value if it has one.
+    const fn hash_slots(node: &Node) -> usize {
+        node.b as usize * 2 + node.flags.contains(Flags::HAS_DEFAULT) as usize
+    }
+
+    /// Inserts an entry into the hash `id` before entry `index` (its length to append). Equal keys are not looked for.
+    /// `false`, changing nothing, if `id` is not a `Hash`, `index` is past its end, or an id is not a node of this arena.
+    pub fn insert_hash_entry(&mut self, id: ValueId, index: usize, key: ValueId, value: ValueId) -> bool {
+        let id = self.resolve(id);
+        let Some(&node) = self.nodes.get(id as usize) else {
+            return false;
+        };
+        if node.kind != Kind::Hash || index > node.b as usize || !self.contains(key) || !self.contains(value) {
+            return false;
+        }
+        self.splice_children(id, Self::hash_slots(&node), index * 2, 0, &[key, value]);
+        self.nodes[id as usize].b += 1;
+        true
+    }
+
+    /// Removes entry `index` of the hash `id`, returning its key and value. `None` if not a `Hash` or out of bounds.
+    pub fn remove_hash_entry(&mut self, id: ValueId, index: usize) -> Option<(ValueId, ValueId)> {
+        let slot = self.child_slot(id, Kind::Hash, 2, index)?;
+        let entry = (self.children[slot], self.children[slot + 1]);
+        let id = self.resolve(id);
+        let node = self.nodes[id as usize];
+        self.splice_children(id, Self::hash_slots(&node), index * 2, 2, &[]);
+        self.nodes[id as usize].b -= 1;
+        Some(entry)
+    }
+
+    /// Removes `id`'s `Object`/`Struct` member `name`, returning its value. [`Arena::push_extra_ivar`] adds one.
+    pub fn remove_member(&mut self, id: ValueId, name: &[u8]) -> Option<ValueId> {
+        let idx = self.member_index(id, name)?;
+        let id = self.resolve(id);
+        let node = &mut self.nodes[id as usize];
+        let end = (node.a + node.b) as usize;
+        node.b -= 1;
+        let value = self.members[idx].1;
+        self.members.copy_within(idx + 1..end, idx);
+        Some(value)
+    }
+
     /// Overwrites `id`'s bytes in place, so every reference to it sees the new content. `None` unless `id` is `Kind::Bytes`.
     pub fn set_bytes_content(&mut self, id: ValueId, bytes: Vec<u8>) -> Option<u32> {
         self.replace_blob(id, Kind::Bytes, bytes)

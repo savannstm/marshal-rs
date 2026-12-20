@@ -11,6 +11,7 @@
 - Added `dump::dump_into` to the Rust API.
 - Added `ReaderState` accessors to the Rust API.
 - Added `wire::MAX_LEN`, the largest length a stream can hold.
+- Added `Arena::{insert_array_values, remove_array_values, insert_hash_entry, remove_hash_entry, remove_member}` to the Rust API.
 - Added `ResumableReader`, `RubyVersion::{ALL, name, from_name}` and `Arena::push_hash_columns` to the Rust API.
 
 ### Changed

@@ -937,3 +937,88 @@ fn hash_columns_match_pairs_and_refuse_uneven_or_foreign_ids() {
     assert!(arena.push_hash_columns(&[one], &[], None).is_none());
     assert!(arena.push_hash_columns(&[one], &[9999], None).is_none());
 }
+
+/// Two containers grown in turn, checked against a `Vec` model: neither may touch the other's slots.
+#[test]
+fn inserting_and_removing_keeps_containers_apart() {
+    let mut arena = Arena::builder();
+    let ids: Vec<_> = (0..200).map(|n| arena.push_fixnum(n)).collect();
+    let arrays = [arena.push_array(&ids[..3]).unwrap(), arena.push_array(&[]).unwrap()];
+    let default = arena.push_bool(true);
+    let hash = arena.push_hash(&[(ids[0], ids[1])], Some(default)).unwrap();
+    let object = arena
+        .push_object(b"Foo".to_vec(), &[(b"@a".to_vec(), ids[1]), (b"@b".to_vec(), ids[2])])
+        .unwrap();
+    let mut models = [ids[..3].to_vec(), vec![]];
+    let mut pairs = vec![(ids[0], ids[1])];
+
+    for step in 0..180 {
+        for (&array, model) in arrays.iter().zip(&mut models) {
+            let at = step * 7 % (model.len() + 1);
+            if step % 5 == 4 {
+                let count = (model.len() - at).min(step % 3);
+                assert!(arena.remove_array_values(array, at, count));
+                model.drain(at..at + count);
+            } else {
+                let values = &ids[step..step + step % 4];
+                assert!(arena.insert_array_values(array, at, values));
+                model.splice(at..at, values.iter().copied());
+            }
+        }
+        if step % 4 == 3 {
+            let at = step % pairs.len();
+            assert_eq!(arena.remove_hash_entry(hash, at), Some(pairs.remove(at)));
+        } else {
+            let at = step % (pairs.len() + 1);
+            assert!(arena.insert_hash_entry(hash, at, ids[step], ids[step + 1]));
+            pairs.insert(at, (ids[step], ids[step + 1]));
+        }
+        for (&array, model) in arrays.iter().zip(&models) {
+            assert!(
+                ValueRef::new(&arena, array)
+                    .array()
+                    .map(|v| v.id())
+                    .eq(model.iter().copied())
+            );
+        }
+        let entries = ValueRef::new(&arena, hash).entries();
+        assert!(entries.map(|(k, v)| (k.id(), v.id())).eq(pairs.iter().copied()));
+        assert_eq!(
+            ValueRef::new(&arena, hash).default_value().map(|v| v.id()),
+            Some(default)
+        );
+    }
+
+    assert_eq!(arena.remove_member(object, b"a"), Some(ids[1]));
+    assert_eq!(arena.remove_member(object, b"a"), None);
+    assert!(arena.push_extra_ivar(object, b"@c", ids[3]));
+    let names: Vec<_> = ValueRef::new(&arena, object)
+        .members()
+        .map(|(name, v)| (name, v.id()))
+        .collect();
+    assert_eq!(names, [(&b"@b"[..], ids[2]), (&b"@c"[..], ids[3])]);
+
+    let root = arena.push_array(&[arrays[0], arrays[1], hash, object]).unwrap();
+    assert!(arena.set_root(root));
+    let dumped = dump(&arena);
+    assert_eq!(dump(&load(&dumped).unwrap()), dumped);
+}
+
+#[test]
+fn inserting_and_removing_refuses_bad_targets() {
+    let mut arena = Arena::builder();
+    let one = arena.push_fixnum(1);
+    let array = arena.push_array(&[one]).unwrap();
+    let hash = arena.push_hash(&[(one, one)], None).unwrap();
+    assert!(!arena.insert_array_values(array, 2, &[one]));
+    assert!(!arena.insert_array_values(array, 0, &[99]));
+    assert!(!arena.insert_array_values(hash, 0, &[one]));
+    assert!(!arena.insert_array_values(99, 0, &[]));
+    assert!(!arena.remove_array_values(array, 0, 2));
+    assert!(!arena.remove_array_values(array, 1, usize::MAX));
+    assert!(!arena.insert_hash_entry(hash, 2, one, one));
+    assert!(!arena.insert_hash_entry(hash, 0, one, 99));
+    assert!(!arena.insert_hash_entry(array, 0, one, one));
+    assert_eq!(arena.remove_hash_entry(hash, 1), None);
+    assert_eq!(arena.remove_member(array, b"a"), None);
+}
