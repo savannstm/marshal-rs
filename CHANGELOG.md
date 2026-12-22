@@ -1,3 +1,9 @@
+## 6.1.0
+
+### Added
+
+- Added `ArenaSeed` (`DeserializeSeed` for `Arena<'static>`) to deserialize `serde` envelopes using a specific `RubyVersion` (matching `Arena::builder_for`).
+
 ## 6.0.0
 
 ### Breaking
@@ -67,15 +73,6 @@
 ### Python
 
 - Added Python bindings.
-- `KIND_COUNT`, `TAG_BYTES` and `RUBY_VERSIONS` expose what the Python enums must match.
-- `le_bytes_to_decimal` returns `None` over `MAX_CONVERTIBLE_BYTES`.
-- A `Writer` sink must take all the bytes of a write.
-- `Reader` no longer takes `symbols=`.
-- Errors from invalid edits name the operation.
-- `load` and `load_many` keep the input `bytes` alive instead of copying every payload out of it.
-- A `Writer` sink gets each token in one `write` call, so a failed write leaves no half token.
-- `Reader` stays failed after a read error.
-- `Writer` leaves no partial token when a write does not fit.
 
 ## 5.1.1
 

@@ -51,5 +51,7 @@ pub use encoding::{
 pub use load::{load, load_as, load_many, load_many_as};
 #[cfg(feature = "alloc")]
 pub use reader::ResumableReader;
+#[cfg(feature = "serde")]
+pub use ser::ArenaSeed;
 #[cfg(feature = "alloc")]
 pub use value::ValueRef;

@@ -296,7 +296,7 @@ checksum = "2e126dda6f34391ab7b444f9922055facc83c07a910da3eb16f1e4d9c45dc777"
 
 [[package]]
 name = "marshal-rs"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "ciborium",
  "criterion",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-rs-capi"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "marshal-rs",
 ]
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-rs-python"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "marshal-rs",
  "pyo3",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "marshal-rs-wasm"
-version = "6.0.0"
+version = "6.1.0"
 dependencies = [
  "js-sys",
  "marshal-rs",
@@ -655,9 +655,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "pin-project-lite",
 ]

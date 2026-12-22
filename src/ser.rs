@@ -680,6 +680,25 @@ impl Serialize for MembersSeq<'_, '_, '_> {
     }
 }
 
+/// Deserializes an [`Arena`] for Ruby `version` (as [`Arena::builder_for`] does), so floats with mantissa tails and
+/// version-specific tags match what `version` loads and dumps.
+#[derive(Clone, Copy, Debug)]
+pub struct ArenaSeed(pub crate::wire::RubyVersion);
+
+impl<'de> DeserializeSeed<'de> for ArenaSeed {
+    type Value = Arena<'static>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        let mut ctx = Ctx {
+            arena: Arena::builder_for(self.0),
+            depth: 0,
+        };
+        let root = ValueSeed { arena: &mut ctx }.deserialize(deserializer)?;
+        ctx.arena.set_root(root);
+        Ok(ctx.arena)
+    }
+}
+
 impl<'de> serde::Deserialize<'de> for Arena<'static> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut ctx = Ctx {
